@@ -15,8 +15,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
-  RUSTDOCFLAGS: -D warnings
 
 jobs:
   test:
@@ -32,7 +30,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release
       # accuracy and cost on this machine, for the log
@@ -47,13 +45,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      # Pinned: a new release brings new lints, and warnings are errors.
-      - uses: dtolnay/rust-toolchain@1.97
+      - uses: actions/checkout@v7
+      # Pinned: a new release brings new lints, and Cargo.toml makes warnings errors.
+      - uses: dtolnay/rust-toolchain@1.100
         with:
           components: clippy, rustfmt
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets
       - run: cargo doc --no-deps
 
   msrv:
@@ -61,7 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.89
       - run: cargo check --all-targets
 
@@ -70,11 +68,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: leanprover/lean-action@v1
         with:
           lake-package-directory: proofs
-      - name: No sorry, and a receipt that covers the integer code
-        run: |
-          ! grep -nw sorry proofs/ExcoProofs.lean
-          cd proofs/anneal && python3 check_receipt.py receipt_helpers.json
+          build-args: --wfail # warnings are errors here too
+      - name: The receipt covers the integer code
+        working-directory: proofs/anneal
+        run: python3 check_receipt.py receipt_helpers.json
