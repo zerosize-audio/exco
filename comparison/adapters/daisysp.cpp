@@ -17,10 +17,10 @@ struct Daisy final : Subject
         filter.SetFreq(float(hz));
         filter.SetRes(float(resonance));
     }
-    void process(const float *in, float *out, size_t n) override
+    void process(const double *in, double *out, size_t n) override
     {
         for (size_t i = 0; i < n; i++)
-            out[i] = filter.Process(in[i]);
+            out[i] = filter.Process(float(in[i]));
     }
 };
 SUBJECT(daisysp, Daisy)

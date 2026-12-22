@@ -72,14 +72,53 @@ for _ in 0..480 {
 }
 ```
 
-The audio path never allocates. It uses AVX2 and FMA where the CPU has them, NEON on ARM, and plain Rust
-elsewhere. There are no dependencies.
+The audio path never allocates. It uses AVX2 and FMA where the CPU has them, with the 32 registers of
+AVX-512VL if there are any, NEON on ARM, and plain Rust elsewhere. There are no dependencies.
+
+In a debug build, optimise at least the dependencies, or the filter is about 60 times slower. It runs at nearly
+full speed if your own code is not optimised:
+
+```toml
+[profile.dev.package."*"]
+opt-level = 3
+```
+
+### Four voices at once
+
+A polyphonic synthesizer should use `Quartet`. It solves the circuits of four voices together, with a voice
+in each lane of every vector:
+
+```rust
+use exco::{Circuit, Controls, Excitation, Pole, Quartet, Vca, per_tick};
+
+let mut quartet = Quartet::new([Circuit::default(); 4], [[Pole::Low; 4]; 4]);
+let vcas = [Vca::new(1.5, 1.5, 0.0); 4];
+let input: [[Excitation; 2]; 4] = Default::default();
+let controls = Controls { pole: [per_tick(1_000.0, 96_000.0); 4], ..Controls::default() };
+let samples: [[f64; 2]; 4] = quartet.process(input.each_ref(), &[controls; 4], &vcas);
+```
+
+Each voice keeps its own circuit, switches, controls, input and stage, and sounds as it would alone: the
+tests hold the two within 1e-9 of each other. The four take as many steps as the busiest of them, so put
+voices with similar cutoffs together if you can choose.
+
+How much that saves depends on the CPU. A `Voice` uses SIMD too, for the four instants of a step. With the
+wide vectors of AVX2, a quartet makes much better use of them. ARM's are half as wide, and one voice nearly
+fills them. One tick of the lead sound below takes, for each voice:
+
+| CPU | `Voice` | `Quartet` |
+|---|---|---|
+| Apple silicon, in a virtual machine | 283 ns | 239 ns |
+| 2.3 GHz Xeon with AVX-512VL | 427 ns | 261 ns |
+| GitHub's x86-64 server | 552 ns | 334 ns |
+| GitHub's ARM server | 671 ns | 676 ns |
 
 ### The parts
 
 | type | what it is for |
 |---|---|
 | `Voice` | one voice's filter. It takes blocks of any number of ticks, so the modulators can run at the host's rate, the filter's, or anything between |
+| `Quartet` | four voices' filters, computed together |
 | `Pole` | a low-pass, a high-pass or disconnected, set for each of the four separately. That gives filters with one to four poles, in 80 combinations |
 | `Mix` | how much of each point of the ladder is heard: low-pass, band-pass, high-pass, notch and phaser from the same four poles, and every blend of them |
 | `Circuit` | the soldered parts: headroom, transistor mismatch, ceilings, pass-band compensation, pitch hold. Any level may be infinite, for a clean filter |
@@ -103,63 +142,85 @@ model.
 ## Beside other filters
 
 These are the ladder filters that other open-source projects ship, each at a fixed commit. They model
-different circuits, so their sounds are not compared. What is measured is what no circuit does: aliasing,
-and a cutoff that drifts from where it was set. For that they are all put to the same work: a resonance
-that peaks 12 dB above DC, and enough drive for 10 % distortion.
+different circuits, so their sounds are not compared. What is compared is how well each one does its own
+job, and for that they are all put to the same work: a resonance that peaks 12 dB above DC, and enough
+drive for 10 % distortion.
 
-![Spectra of a 1.76 kHz saw through a 6 kHz low-pass at 48 kHz. EXCO shows only harmonics down to −190 dB up to 21 kHz; VCV Fundamental has aliases up to −78 dB, JUCE to −40 dB and Surge XT to −34 dB](docs/spectra.png)
+**Of the eight, EXCO is by far the closest to its own circuit.** An analog circuit has no sample rate. A
+digital model of one does, and the higher it is, the closer the model gets. So each filter is compared with
+itself at 64 times the rate, with all its knobs in the same place. The difference holds everything that the
+sample rate does to the sound: aliasing, wrong tuning, a bent response and wrong distortion.
+
+![Left: distance from the own circuit against time per voice and sample. EXCO is at −208 dB, all others are between 0 and −63 dB, even oversampled 16 times. Right: how far the resonant peak drifts from the cutoff between 100 Hz and 16 kHz](docs/tradeoff.png)
+
+Distance from its own circuit from 20 Hz to 20 kHz, in dB relative to the signal, for three saws:
+
+| filter | 220 Hz at 1.5 kHz | 1.76 kHz at 6 kHz | 3.52 kHz at 12 kHz | 4× oversampled | 16× oversampled |
+|---|---|---|---|---|---|
+| **EXCO** | **−211** | **−208** | **−215** | | |
+| [DaisySP](https://github.com/electro-smith/DaisySP) `LadderFilter` | −51 | −32 | −22 | −68 / −50 / −44 | −81 / −63 / −58 |
+| [Surge XT](https://github.com/surge-synthesizer/sst-filters) Vintage Ladder | −39 | −22 | −15 | −53 / −36 / −30 | −67 / −50 / −45 |
+| [JUCE](https://github.com/juce-framework/JUCE) `LadderFilter` | −43 | −18 | −7 | −54 / −41 / −31 | −67 / −53 / −48 |
+| [VCV Fundamental](https://github.com/VCVRack/Fundamental) VCF | −29 | −18 | −11 | −42 / −30 / −24 | −56 / −44 / −37 |
+| Huovilainen, as in Csound ([MoogLadders](https://github.com/ddiakopoulos/MoogLadders)) | −29 | −20 | −16 | −41 / −31 / −26 | −55 / −44 / −38 |
+| D'Angelo and Välimäki ([MoogLadders](https://github.com/ddiakopoulos/MoogLadders)) | −16 | −4 | 0 | −31 / −17 / −9 | −46 / −33 / −26 |
+| [FunDSP](https://github.com/SamiPerttu/fundsp) `moog` | −2 | 0 | −1 | −5 / −3 / −4 | −11 / −10 / −10 |
+
+**Aliasing** alone is everything between the harmonics:
+
+| filter | 220 Hz at 1.5 kHz | 1.76 kHz at 6 kHz | 3.52 kHz at 12 kHz | 4× oversampled | 16× oversampled |
+|---|---|---|---|---|---|
+| **EXCO** | **−231** | **−228** | **−227** | | |
+| VCV Fundamental | −75 | −71 | −67 | −121 / −126 / −130 | −115 / −121 / −124 |
+| Surge XT | −44 | −30 | −22 | −94 / −79 / −78 | −123 / −116 / −111 |
+| JUCE | −49 | −35 | −29 | −103 / −83 / −74 | −113 / −97 / −91 |
+| DaisySP | −53 | −36 | −28 | −104 / −86 / −77 | −128 / −133 / −136 |
+| Huovilainen | −42 | −28 | −23 | −95 / −81 / −80 | −287 / −290 / −304 |
+| D'Angelo and Välimäki | −45 | −41 | oscillates | −98 / −98 / −119 | −291 / −304 / −310 |
+| FunDSP | −166 | −46 | −25 | −309 / −249 / −137 | −305 / −310 / −312 |
+
+![Spectra of a 1.76 kHz saw through a 6 kHz low-pass at 48 kHz. EXCO shows only harmonics down to −239 dB up to 20 kHz; VCV Fundamental has aliases up to −78 dB, JUCE to −40 dB and Surge XT to −34 dB](docs/spectra.png)
 
 *A 1.76 kHz saw into a 6 kHz low-pass, each filter at 48 kHz as shipped. The two orange lines above
 20 kHz in EXCO's spectrum are where the half-band filter has not closed yet.*
 
-Everything between the harmonics from 20 Hz to 20 kHz, in dB relative to the signal:
+As shipped, EXCO has the least. Inside an ideal 16× oversampler, three of the others have even less, and
+FunDSP's in two of the tests at 4×. Nobody can hear or record that difference: a 24-bit converter ends at
+−144 dB. What the oversampler does not mend is the first table.
 
-| filter | 220 Hz at 1.5 kHz | 1.76 kHz at 6 kHz | 3.52 kHz at 12 kHz | the same inside a 4× oversampler |
-|---|---|---|---|---|
-| **EXCO** | **−153** | **−153** | **−129** | |
-| [VCV Fundamental](https://github.com/VCVRack/Fundamental) VCF | −75 | −71 | −67 | −121 / −126 / −130 |
-| [Surge XT](https://github.com/surge-synthesizer/sst-filters) Vintage Ladder | −44 | −30 | −22 | −94 / −79 / −78 |
-| [JUCE](https://github.com/juce-framework/JUCE) `LadderFilter` | −49 | −35 | −29 | −103 / −83 / −74 |
-| [DaisySP](https://github.com/electro-smith/DaisySP) `LadderFilter` | −53 | −36 | −28 | −104 / −86 / −77 |
-| Huovilainen, as in Csound ([MoogLadders](https://github.com/ddiakopoulos/MoogLadders)) | −42 | −28 | −23 | −95 / −81 / −80 |
-| D'Angelo and Välimäki ([MoogLadders](https://github.com/ddiakopoulos/MoogLadders)) | −45 | −41 | oscillates | −98 / −98 / −119 |
-| [FunDSP](https://github.com/SamiPerttu/fundsp) `moog` | −152 | −46 | −25 | −159 / −157 / −137 |
+EXCO is also the only one of the eight whose resonance stays where the knob puts it. From 100 Hz to 15 kHz
+its peak moves by 0.1 cents and its height by 0.3 dB.
 
-![Left: aliasing against time per sample for each filter, as shipped and oversampled. Right: how far the resonant peak drifts from the cutoff between 100 Hz and 16 kHz](docs/tradeoff.png)
+**What it costs.** At 48 kHz a sample takes 715 ns for a voice alone and 423 ns for one in a quartet, 3.4 and
+2.0 % of a core of a 2.3 GHz Xeon. As shipped, the others take 15 to 254 ns. If their accuracy is enough for
+your sound, that is the better deal: a filter can be far from its circuit and still sound good, and nothing
+here says which one sounds best.
 
-Of these eight filters at 48 kHz as shipped, EXCO has the least aliasing, and it is the only one whose
-resonance stays in tune up to 15 kHz. That is all these measurements show: inside a 4× oversampler,
-FunDSP's filter aliases even less, and nobody has compared how they sound.
+If EXCO is too slow, call `set_max_angle(0.8)`. High cutoffs then take about a third less time and alias more.
 
-**What it costs.** One voice of EXCO takes 533 ns per sample at 48 kHz on a 2.3 GHz Xeon, about 2.6 % of
-a core. As shipped, the others take 16 to 276 ns. Four of the seven stay cheaper even inside a 4×
-oversampler, and VCV's and Surge's code computes four voices in the time shown. If their aliasing at 4× is
-low enough for you and the drift in the right-hand panel does not matter, that is the better deal.
-
-**What it buys.** The resonance stays where the knob puts it: from 100 Hz to 15 kHz its peak moves by
-0.1 cents and its height by 0.3 dB. Nothing has to be tuned by hand, and nothing starts to
-oscillate on the way up. Oversampling by 4 moves the others' curves up by two octaves.
-
-[`comparison/`](comparison) has the harness, the exact commits and the settings.
+[`comparison/`](comparison) has the harness, the exact commits and the settings. No commercial plugin was
+measured.
 
 ## Close to its circuit
 
-How well the equations are solved is a separate question. The reference integrates them with classical
-Runge-Kutta at 64 steps per tick, restarted at each edge, and shares nothing with EXCO's method:
+The table above compares EXCO with itself. This one compares it with a reference that shares nothing with
+its method: classical Runge-Kutta at 256 steps per tick, restarted at each edge.
 
-| signal | error | one tick | solver passes |
-|---|---|---|---|
-| bass, 221 Hz into a 1 kHz low-pass | −173 dB | 146 ns | 1.03 |
-| driven, 221 Hz into a 2 kHz low-pass | −185 dB | 137 ns | 1.14 |
-| lead, 1.76 kHz into a 6 kHz low-pass | −153 dB | 221 ns | 2.23 |
-| top, 3.52 kHz into a 15 kHz low-pass | −141 dB | 438 ns | 4.52 |
-| two low and two high poles, 441 Hz at 4 kHz | −173 dB | 173 ns | 1.74 |
-| four high poles, 441 Hz at 2 kHz | −151 dB | 304 ns | 2.03 |
-| high-pass mix of a low-pass, 441 Hz at 2 kHz | −170 dB | 262 ns | 1.72 |
+| signal | error | aliasing | a tick, alone | in a quartet |
+|---|---|---|---|---|
+| bass, 221 Hz into a 1 kHz low-pass | −201 dB | −223 dB | 186 ns | 107 ns |
+| driven, 221 Hz into a 2 kHz low-pass | −203 dB | −228 dB | 206 ns | 143 ns |
+| lead, 1.76 kHz into a 6 kHz low-pass | −203 dB | −222 dB | 427 ns | 261 ns |
+| top, 3.52 kHz into a 15 kHz low-pass | −201 dB | −209 dB | 661 ns | 386 ns |
+| two low and two high poles, 441 Hz at 4 kHz | −194 dB | −196 dB | 295 ns | 195 ns |
+| four high poles, 441 Hz at 2 kHz | −199 dB | −197 dB | 630 ns | 286 ns |
+| high-pass mix of a low-pass, 441 Hz at 2 kHz | −193 dB | −193 dB | 348 ns | 215 ns |
 
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example accuracy
 ```
+
+These are measurements of seven settings, and say nothing certain about any other.
 
 "Error" means distance from the equations in [MATH_SPEC.md](MATH_SPEC.md). How close those are to a
 given piece of hardware depends on the constants in `Circuit`, which have to be measured.
@@ -186,8 +247,10 @@ It is off by default, because the circuit has no such thing.
 [`proofs/`](proofs/README.md) has Lean 4 proofs that the discretised filter balances its energy and stays
 bounded for ever, for every setting of the switches and under any modulation. For four low-pass poles
 they also show that the closed loop has only one solution. The integer code behind its loops and ring
-buffer is verified with Google Anneal on the compiler's own intermediate code. The page also says what
-is not proved, above all the floating-point rounding.
+buffer is verified with Google Anneal on the compiler's own intermediate code.
+
+Not proved yet is how accurate it is. The figures on this page are measurements of the settings that they name.
+The [proofs' page](proofs/README.md) lists what else is open.
 
 ## Where it comes from
 
@@ -210,8 +273,7 @@ know of one, please open an issue.
 
 ## Status
 
-EXCO is new, and its API may still change before 1.0. It needs Rust 1.89 or newer. Next on the list is
-solving several voices in one instruction stream.
+EXCO is new, and its API may still change before 1.0. It needs Rust 1.89 or newer.
 
 ```sh
 cargo test --release

@@ -19,11 +19,11 @@ struct Vcv final : Subject
         frame.cutoff = float(std::min(hz / rate, 0.499));
         frame.resonance = float(resonance);
     }
-    void process(const float *in, float *out, size_t n) override
+    void process(const double *in, double *out, size_t n) override
     {
         for (size_t i = 0; i < n; i++)
         {
-            frame.input = in[i];
+            frame.input = float(in[i]);
             filter.process(frame);
             out[i] = frame.lowpass[0];
         }

@@ -15,6 +15,23 @@ fn main() {
     let ladder = vcf[..end].replace("#include \"plugin.hpp\"", "");
     std::fs::write(out.join("vcv_ladder.inc"), ladder).unwrap();
 
+    // FunDSP's filter computes in 64 bits, but its frames are floats, whose rounding would be louder than
+    // what is left of its aliasing at 16x. So the filter is cut out of its source, and gets the samples as
+    // they are.
+    let moog = std::fs::read_to_string(external.join("fundsp/src/moog.rs")).unwrap();
+    let part = |from: &str, to: &str| {
+        let start = moog.find(from).unwrap_or_else(|| panic!("no `{from}` in FunDSP's filter"));
+        let end = moog[start..].find(to).unwrap_or_else(|| panic!("no `{to}` in FunDSP's filter"));
+        &moog[start..start + end]
+    };
+    let filter = part("#[derive(Default, Clone)]", "impl<F: Real, N: Size<f32>> AudioNode for Moog<F, N>");
+    let tick = part("let x = ", "[convert(self.s3)].into()").replace("convert(input[0])", "input");
+    let exact = format!(
+        "{filter}\nimpl<F: Real, N: Size<f32>> Moog<F, N> {{\n    pub fn tick(&mut self, input: F) -> F {{\n        \
+         {tick}self.s3\n    }}\n    pub fn set_rate(&mut self, rate: F) {{\n        self.sample_rate = rate;\n    }}\n}}\n"
+    );
+    std::fs::write(out.join("fundsp_moog.rs"), exact).unwrap();
+
     let cpp = || {
         let mut build = cc::Build::new();
         build.cpp(true).std("c++20").warnings(false).opt_level(3).flag_if_supported("-w");

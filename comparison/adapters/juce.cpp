@@ -29,12 +29,12 @@ struct JuceLadder final : Subject
         filter.setResonance(float(resonance));
         filter.reset(); // the controls jump there
     }
-    void process(const float *in, float *out, size_t n) override
+    void process(const double *in, double *out, size_t n) override
     {
         for (size_t i = 0; i < n; i++)
         {
             filter.updateSmoothers();
-            out[i] = filter.processSample(in[i], 0);
+            out[i] = filter.processSample(float(in[i]), 0);
         }
     }
 };

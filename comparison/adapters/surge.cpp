@@ -31,10 +31,10 @@ struct VintageLadder final : Subject
         // no glide from the last setting
         std::fill(state.dC, state.dC + sst::filters::n_cm_coeffs, SIMD_MM(setzero_ps)());
     }
-    void process(const float *in, float *out, size_t n) override
+    void process(const double *in, double *out, size_t n) override
     {
         for (size_t i = 0; i < n; i++)
-            out[i] = SIMD_MM(cvtss_f32)(run(&state, SIMD_MM(set1_ps)(in[i])));
+            out[i] = SIMD_MM(cvtss_f32)(run(&state, SIMD_MM(set1_ps)(float(in[i]))));
     }
 };
 SUBJECT(surge_ladder, VintageLadder)

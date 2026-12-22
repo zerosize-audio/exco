@@ -28,4 +28,5 @@ fetch simde https://github.com/simd-everywhere/simde 71fd833d9666141edcd1d3c109a
 fetch Fundamental https://github.com/VCVRack/Fundamental ce3326407eb49ba188509b07912d58772b22e284 /LICENSE.md /src/VCF.cpp
 fetch Rack https://github.com/VCVRack/Rack 061ccf63c1758599396ac1bb10d47345d9d34076 /LICENSE.md /include/
 fetch DaisySP https://github.com/electro-smith/DaisySP 2c72eaf9eac5fc0dca1919d65d606da907832618 /LICENSE /Source/Filters/ /Source/Utility/
+fetch fundsp https://github.com/SamiPerttu/fundsp 8479a70d813d539c67a908f88e65f6b0b344122e /LICENSE-MIT /LICENSE-APACHE /src/moog.rs
 fetch MoogLadders https://github.com/ddiakopoulos/MoogLadders a968ec6ddfe1cf9b228faea277cb0e66a060639a /LICENSE /README.md /src/
