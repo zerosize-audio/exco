@@ -14,7 +14,7 @@ the API.
 
 First release.
 
-- `Voice`: four saturating poles in a saturating loop, solved in continuous time, with one projection to
+- `Voice`: one to four saturating poles in a saturating loop, solved in continuous time, with one projection to
   samples.
 - `Pole`: each pole is a low-pass, a high-pass or disconnected. `Mix` blends the five points of the
   ladder and may move at audio rate.

@@ -1,8 +1,8 @@
-//! A nonlinear four-pole synthesizer filter, solved in continuous time.
+//! A nonlinear synthesizer filter with one to four poles, solved in continuous time.
 //!
 //! EXCO stands for *exact-event collocation*. The filter hears the oscillators' continuous
 //! waveform, with every edge at its exact time. Between the edges it solves the circuit's
-//! differential equations by 8th-order Gauss–Legendre collocation, all four poles and the
+//! differential equations by 8th-order Gauss–Legendre collocation, all poles and the
 //! resonance loop together. The signal is sampled once, at the very end.
 //!
 //! # Where to start

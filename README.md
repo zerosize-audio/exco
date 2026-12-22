@@ -5,16 +5,17 @@
 [![CI](https://github.com/zerosize-audio/exco/actions/workflows/ci.yml/badge.svg)](https://github.com/zerosize-audio/exco/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-EXCO (*exact-event collocation*) is a nonlinear four-pole filter for synthesizers, written in Rust. Four
-saturating cells sit in a saturating resonance loop, as in the classic OTA filters. Each can be a
-low-pass or a high-pass with its own cutoff, and every control can move at audio rate.
+EXCO (*exact-event collocation*) is a nonlinear filter with one to four poles for synthesizers, written in
+Rust. Its saturating cells sit in a saturating resonance loop, as in the classic OTA filters. Each of the
+four can be a low-pass or a high-pass with its own cutoff, or be disconnected, and every control can move
+at audio rate.
 
 Most digital filters sample the input, saturate the samples, and then fight the aliasing that this
 causes. EXCO samples once, at the very end:
 
 1. **The oscillators hand over their waveform.** Each tick is a curve plus the edges of saws and pulses
    at their exact times. The saturating cells hear the same sharp edges as in a circuit.
-2. **The circuit is solved between the edges** by Gauss-Legendre collocation of order 8. All four poles
+2. **The circuit is solved between the edges** by Gauss-Legendre collocation of order 8. All poles
    and the loop are solved together, with no unit delay and no frequency warping.
 3. **What follows the filter runs in continuous time too.** A saturating VCA is evaluated at the solver's
    own nodes and needs no oversampling of its own.
@@ -79,7 +80,7 @@ elsewhere. There are no dependencies.
 | type | what it is for |
 |---|---|
 | `Voice` | one voice's filter. It takes blocks of any number of ticks, so the modulators can run at the host's rate, the filter's, or anything between |
-| `Pole` | a low-pass, a high-pass or disconnected, set for each of the four separately |
+| `Pole` | a low-pass, a high-pass or disconnected, set for each of the four separately. That gives filters with one to four poles, in 80 combinations |
 | `Mix` | how much of each point of the ladder is heard: low-pass, band-pass, high-pass, notch and phaser from the same four poles, and every blend of them |
 | `Circuit` | the soldered parts: headroom, transistor mismatch, ceilings, pass-band compensation, pitch hold. Any level may be infinite, for a clean filter |
 | `Excitation` | what the filter hears: polynomials and edges |
@@ -125,6 +126,10 @@ Everything between the harmonics from 20 Hz to 20 kHz, in dB relative to the sig
 | [FunDSP](https://github.com/SamiPerttu/fundsp) `moog` | −152 | −46 | −25 | −159 / −157 / −137 |
 
 ![Left: aliasing against time per sample for each filter, as shipped and oversampled. Right: how far the resonant peak drifts from the cutoff between 100 Hz and 16 kHz](docs/tradeoff.png)
+
+Of these eight filters at 48 kHz as shipped, EXCO has the least aliasing, and it is the only one whose
+resonance stays in tune up to 15 kHz. That is all these measurements show: inside a 4× oversampler,
+FunDSP's filter aliases even less, and nobody has compared how they sound.
 
 **What it costs.** One voice of EXCO takes 533 ns per sample at 48 kHz on a 2.3 GHz Xeon, about 2.6 % of
 a core. As shipped, the others take 16 to 276 ns. Four of the seven stay cheaper even inside a 4×

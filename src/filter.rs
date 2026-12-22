@@ -1,4 +1,4 @@
-//! The solver: four saturating cells in a saturating loop, as one continuous-time system.
+//! The solver: up to four saturating cells in a saturating loop, as one continuous-time system.
 
 use crate::circuit::{Circuit, Controls, Pole, feedback_sign};
 use crate::excitation::Excitation;
