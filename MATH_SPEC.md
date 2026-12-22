@@ -1,6 +1,6 @@
 # The maths of EXCO
 
-Names in *italics* are theorems in [`proofs/ExcoProofs.lean`](proofs/ExcoProofs.lean). A *tick* is one
+Names in *italics* are theorems in [`proofs/`](proofs/README.md). A *tick* is one
 sample at the filter's rate, and time runs from 0 to 1 across it.
 
 ## 1. The circuit
@@ -94,8 +94,8 @@ ladders per pass.
 
 The signals of `examples/accuracy.rs` take 1.5 to 2.2 passes per step.
 
-$\tanh$ is a quotient of two cubics in $\theta^2$ up to 2.5, within $5\cdot10^{-11}$, and an exponential above
-that. The offsets $\varepsilon_p$ go through the same function, so that silence stays silent.
+$\tanh$ is a quotient of two cubics in $\theta^2$ up to 2.5, within $4\cdot10^{-11}$ of its value, and an
+exponential above that. The offsets $\varepsilon_p$ go through the same function, so that silence stays silent.
 
 **Four voices at once.** Nothing in this section depends on which voice an equation belongs to. `Quartet`
 solves the equations of four voices with one voice in each lane of a vector, and `Voice` those of one with
@@ -105,8 +105,9 @@ converged, but each has its own edges, its own steps and its own test for stoppi
 ## 5. Step size
 
 No pole turns by more than 0.25 radians in a step, so at 96 000 ticks a second steps are cut from 3.8 kHz
-up. The error falls with the eighth power, about 48 dB per halving. `set_max_angle` trades it for speed:
-all the limits below move with it.
+up. The error at the end of a step falls with the eighth power of its length, about 48 dB per halving.
+`set_max_angle` moves this limit and the ones below. Every step then has to pass the check of section 6,
+which may ask for a shorter one.
 
 The poles are not all that moves. A saturator that hears the input directly follows the input's slope, not
 the pole's, and its $\tanh$ has poles of its own in the complex plane, at $\pm i\pi/2$. A step that crosses too
@@ -137,11 +138,68 @@ cover equal poles. The second is a bound for spread ones too, and saves steps wh
 it is not, the first is a compromise between accuracy and cost: the fastest runaways turn further than 0.25 in
 a step.
 
-A step that has not converged in 12 passes is done again in two halves, down to 1/64 of the piece. If
-even that fails, the voltages are held to the bound of *cell_step_bounded*, which no exact solution
-exceeds.
+A step that has not converged in 12 passes, or does not pass the check, is done again in two halves, down to
+1/64 of the piece. One that still has not converged is held to the bound of *cell_step_bounded*, which no
+exact solution exceeds. `Effort` counts both kinds of steps that could not be made any shorter.
 
-## 6. Back to samples
+## 6. The check of every step
+
+A step gives a curve $P_p$ for each capacitor, the quartic through its start and its four nodes. The solution
+$v_p$ that starts at the same point is not known. But the curves can be put into the circuit's equations, and
+how badly they fit bounds how far they are from it:
+
+$$|v_p(t) - P_p(t)| \le \text{bound}_p \quad\text{at every instant } t \text{ of the step}.$$
+
+A step passes if all its bounds are below $10^{-7}$ of the circuit's smallest level (`set_max_error`), 35 nV in
+the default circuit. *step_is_accurate* proves the inequality for any curves, however they were found, and for
+every circuit, input, movement of the controls and setting of the switches. In this section time $z$ runs from
+−1 to 1 over the step.
+
+**1. Series.** The curves, the input and the controls are polynomials. Only the saturators are not. For
+$T = \tanh u$, $T' = (1 - T^2)\,u'$, so with the coefficients $t_i$, $u_i$ and $q_i$ of $T$, $u$ and $1 - T^2$
+
+$$t_i = \frac1i\sum_{j=1}^{i} j\,u_j\,q_{i-j}, \qquad q_i = -\sum_{j=0}^{i} t_j t_{i-j} \quad (i > 0).$$
+
+Seven terms are kept. What the finite series $T$ misses of its own equation are the products of terms that
+come to the power 6 or more. With $\rho$ the sum of their sizes, $\lambda = \sum_i i\,|u_i|$ and
+$\tau = \sum_i |t_i|$, all errors that this makes on the way, and that of $t_0$, come to no more than
+
+$$|T - \tanh u| \le \left(|t_0|\,10^{-10} + \tfrac{\rho}{7}\right)(1 + x + x^2)^8,
+\qquad x = \tfrac18(1 + \tau)\lambda \le 1$$
+
+(*IsTanh.close*). The input stage, the resonance amplifier and the four cells are done one after the other. Each
+bound takes in those of what it is fed with: $\tanh$ never makes an error larger. In a loop without a low-pass the
+amplifier's equation $y + k\tanh y = x$ is solved term by term in the same way.
+
+**2. Drift.** This gives the current along each curve as a polynomial, and its distance from the curve's
+slope as another, the mismatch $m$. The method makes $m$ zero at the nodes, up to what the iteration has left. So
+$m = M q + r$, where $M = z^4 - \tfrac67 z^2 + \tfrac3{35}$ has its roots there, and $r$ is a tiny cubic.
+$M$ is orthogonal to all cubics, so its integrals stay small on the way and end at zero:
+
+$$\left|\int_{-1}^{z} m\right| \le 0.019\,|q_0| + 0.0135\,|q_1| + 0.013\,|q_2|
++ 2|r_0| + \tfrac12|r_1| + \tfrac23|r_2| + \tfrac14|r_3|$$
+
+(*abs_swept_le*). With the error of the series this is the pole's own error $D_p$.
+
+**3. Spread.** Every error moves the currents of its own pole and of those behind it, and round the loop of all.
+A pole that turns by $\zeta_p$ passes an error on to its own current at no more than that rate. With $a_p$ the
+error in front of the pole and $w_p$ its own mean error over the step,
+
+$$B_p = \zeta_p (a_p + w_p), \qquad w_p = D_p + \tfrac12 B_p, \qquad \text{bound}_p = D_p + B_p$$
+
+where $a_{p+1} = w_p$ behind a low-pass and $a_p + w_p$ behind a high-pass, and $a_1$ is the loop gain times what
+the last pole returns. That is linear in $a_1$, so one division closes the loop (*spread_closes*). Errors that
+feed on each other like this never exceed that solution (*errors_below_lines*).
+
+The bound grows with the fifth power of a step's length. From the last bound, the next tick knows how many steps
+it needs, and few steps are done in vain. In the unit tests, which take longer steps than most, the bound is
+typically within 50 times the largest error on the way through the step. At the end of the step, where the next
+one starts, the error is much smaller still.
+
+The check needs one evaluation of the circuit, on series instead of numbers, and no iteration. It adds about
+half to the time of a step.
+
+## 7. Back to samples
 
 The output is known at each step's four nodes. Its Legendre moments over the tick,
 
@@ -168,7 +226,7 @@ integrated with the filter's own.
 from 7/12 on. The two filters set the floor: whatever the solver does, nothing here is cleaner than about
 −190 dB.
 
-## 7. Pitch hold
+## 8. Pitch hold
 
 For a cell driven by $e(t)$, the resistor that would do the same work has the conductance
 

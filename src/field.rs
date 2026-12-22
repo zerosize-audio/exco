@@ -14,8 +14,10 @@
 
 use std::ops::{Add, Div, Mul, Sub};
 
-use crate::ladder::Complex;
-use crate::simd::{Nodes, Pair, Simd};
+use crate::filter::Judge;
+use crate::ladder::{Complex, Kind, Ways};
+use crate::series::{Series, TERMS, saturated};
+use crate::simd::{Nodes, Pair, Simd, run};
 use crate::tableau::{FROM_EIGEN, INTO_EIGEN};
 use crate::tanh::{REACH, by_exponential, by_quotient, change};
 
@@ -79,6 +81,33 @@ pub(crate) trait Field<const L: usize>:
     fn pick_pair(mask: Mask<Self, L>, a: Self::Pair, b: Self::Pair) -> Self::Pair;
     fn load_complex(x: &[[f64; L]; 4]) -> Complex<Self::Pair>;
     fn store_complex(x: Complex<Self::Pair>) -> [[f64; L]; 4];
+
+    // A field can also hold something for each of the four poles instead of the four instants. What
+    // there is only once for each voice then fits into one vector, with every lane in use if there are
+    // four voices, and the same in every lane if there is one.
+
+    /// One number for each voice as a vector.
+    fn once(x: Self::Each) -> Self::Voice;
+    /// The number from such a vector.
+    fn each_of(x: Self::Voice) -> Self::Each;
+    /// Voices from `a` where the mask is set, others from `b`.
+    fn pick_once(mask: Mask<Self, L>, a: Self::Voice, b: Self::Voice) -> Self::Voice;
+    /// Instant `i` of pole `j` becomes pole `j` of instant `i`.
+    fn by_instant(poles: [Self; 4]) -> [Self; 4];
+    /// The signal in front of each pole, for the loop's input `x` and the capacitors' voltages.
+    fn in_front(x: Self::Voice, voltages: Self, kinds: [Kind; 4], ways: &[Ways; L]) -> Self;
+    /// What comes out of the last pole when the loop's input is 0.
+    fn behind(voltages: Self, kinds: [Kind; 4], ways: &[Ways; L]) -> Self::Voice;
+    /// The series of `tanh` for each pole.
+    fn saturated(u: &Series<Self>) -> Series<Self>;
+    /// The same for two things that there are once for each voice.
+    fn saturated_twice(
+        a: &Series<Self::Voice>,
+        b: &Series<Self::Voice>,
+    ) -> (Series<Self::Voice>, Series<Self::Voice>);
+
+    /// The check of a step: the voices that pass it, a bit for each, and bounds of their errors.
+    fn judge(step: Judge<'_, L>) -> (u32, [f64; L]);
 }
 
 /// A yes or no for each voice of a field.
@@ -330,6 +359,58 @@ impl<S: Simd> Field<1> for S {
     fn store_complex(x: Complex<S::Half>) -> [[f64; 1]; 4] {
         <S as Field<1>>::store(S::join(x.re, x.im))
     }
+
+    #[cfg_attr(optimised, inline(always))]
+    fn once(x: f64) -> S {
+        <S as Simd>::splat(x)
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn each_of(x: S) -> f64 {
+        x.to_array()[0]
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn pick_once(mask: bool, a: S, b: S) -> S {
+        if mask { a } else { b }
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn by_instant(poles: [Self; 4]) -> [Self; 4] {
+        S::transpose(poles)
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn in_front(x: S, voltages: Self, _: [Kind; 4], [ways]: &[Ways; 1]) -> Self {
+        Simd::mul_add(x, S::new(ways.straight), voltages.lanes_columns(&ways.across))
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn behind(voltages: Self, _: [Kind; 4], [ways]: &[Ways; 1]) -> S {
+        voltages.lanes_columns(&ways.out)
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn saturated(u: &Series<Self>) -> Series<Self> {
+        saturated(u)
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn saturated_twice(a: &Series<S>, b: &Series<S>) -> (Series<S>, Series<S>) {
+        // half a vector is enough for each
+        let mut both = *a;
+        for i in 0..TERMS {
+            both.c[i] = S::join(a.c[i].split().0, b.c[i].split().0);
+        }
+        both.r = S::join(a.r.split().0, b.r.split().0);
+        let both = saturated(&both);
+        let (mut a, mut b) = (both, both);
+        for i in 0..TERMS {
+            let (low, high) = both.c[i].split();
+            (a.c[i], b.c[i]) = (S::join(low, low), S::join(high, high));
+        }
+        let (low, high) = both.r.split();
+        (a.r, b.r) = (S::join(low, low), S::join(high, high));
+        (a, b)
+    }
+
+    #[cfg_attr(optimised, inline(always))]
+    fn judge(step: Judge<'_, 1>) -> (u32, [f64; 1]) {
+        run(step)
+    }
 }
 
 /// Four voices: a vector for each instant, and in it a lane for each voice.
@@ -549,5 +630,65 @@ impl<S: Simd> Field<4> for Abreast<S> {
     #[cfg_attr(optimised, inline(always))]
     fn store_complex(x: Complex<AbreastPair<S>>) -> [[f64; 4]; 4] {
         [x.re.0[0].to_array(), x.re.0[1].to_array(), x.im.0[0].to_array(), x.im.0[1].to_array()]
+    }
+
+    #[cfg_attr(optimised, inline(always))]
+    fn once(x: S) -> S {
+        x
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn each_of(x: S) -> S {
+        x
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn pick_once(mask: S, a: S, b: S) -> S {
+        S::pick_lanes(mask, a, b)
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn by_instant([a, b, c, d]: [Self; 4]) -> [Self; 4] {
+        let instant = |i: usize| Self([a.0[i], b.0[i], c.0[i], d.0[i]]);
+        [instant(0), instant(1), instant(2), instant(3)]
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn in_front(x: S, voltages: Self, kinds: [Kind; 4], _: &[Ways; 4]) -> Self {
+        let v = voltages.0;
+        let b = kinds[0].pass::<S, 4>(x, v[0]);
+        let c = kinds[1].pass::<S, 4>(b, v[1]);
+        let d = kinds[2].pass::<S, 4>(c, v[2]);
+        Self([x, b, c, d])
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn behind(voltages: Self, kinds: [Kind; 4], _: &[Ways; 4]) -> S {
+        let mut y = <S as Simd>::splat(0.0);
+        for p in 0..4 {
+            y = kinds[p].pass::<S, 4>(y, voltages.0[p]);
+        }
+        y
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn saturated(u: &Series<Self>) -> Series<Self> {
+        // one pole after the other: the terms of all four would not fit into the registers
+        let mut t = Series { c: [<Self as Field<4>>::splat(0.0); TERMS], r: <Self as Field<4>>::splat(0.0) };
+        for p in 0..4 {
+            let mut own = Series { c: [u.r.0[p]; TERMS], r: u.r.0[p] };
+            for i in 0..TERMS {
+                own.c[i] = u.c[i].0[p];
+            }
+            let own = saturated(&own);
+            for i in 0..TERMS {
+                t.c[i].0[p] = own.c[i];
+            }
+            t.r.0[p] = own.r;
+        }
+        t
+    }
+    #[cfg_attr(optimised, inline(always))]
+    fn saturated_twice(a: &Series<S>, b: &Series<S>) -> (Series<S>, Series<S>) {
+        (saturated(a), saturated(b))
+    }
+
+    #[cfg_attr(optimised, inline(always))]
+    fn judge(step: Judge<'_, 4>) -> (u32, [f64; 4]) {
+        run(step)
     }
 }

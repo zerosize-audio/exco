@@ -270,6 +270,11 @@ impl Quartet {
         self.solver.set_max_angle(radians);
     }
 
+    /// How far a voltage may be from the exact solution, for all four ([`Filter::set_max_error`]).
+    pub fn set_max_error(&mut self, part: f64) {
+        self.solver.set_max_error(part);
+    }
+
     /// The fixed parts of a voice's circuit, as given.
     #[must_use]
     pub fn circuit(&self, voice: usize) -> &Circuit {

@@ -7,7 +7,8 @@
 //! The reference integrates the circuit's differential equations with classical Runge–Kutta at 256
 //! steps per tick, restarted at every edge of the input: a method that shares nothing with the
 //! filter's. Both signals pass the same projection kernel. That takes a few minutes; give another
-//! number of steps as an argument to see what the reference itself is good for.
+//! number of steps as an argument to see what the reference itself is good for. The last column counts
+//! the steps that did not pass the check of their accuracy.
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 #![allow(clippy::many_single_char_names)]
 
@@ -140,9 +141,10 @@ fn main() {
     let fineness = std::env::args().nth(1).map_or(256.0, |s| s.parse().expect("a number of steps"));
     let circuit = Circuit { offset: [0.03, -0.02, 0.025, -0.03], ..Circuit::default() };
     println!(
-        "| signal | error (dB) | aliasing (dB) | a voice's tick, alone / in a quartet (ns) | steps | passes |"
+        "| signal | error (dB) | aliasing (dB) | a voice's tick, alone / in a quartet (ns) | steps | passes | \
+         not proved |"
     );
-    println!("|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|");
     for case in &CASES {
         let input = saws(case);
         let gain = if case.poles == BP { 1.0 } else { 1.0 + 0.36 * case.resonance };
@@ -182,8 +184,9 @@ fn main() {
         let alias = db((1..signal.len()).filter(|k| k % case.periods != 0).map(|k| signal[k]).sum());
         let steps = steps / TICKS as f64;
         println!(
-            "| {} | {error:.0} | {alias:.0} | {alone:.0} / {together:.0} | {steps:.1} | {passes:.1} |",
-            case.name
+            "| {} | {error:.0} | {alias:.0} | {alone:.0} / {together:.0} | {steps:.1} | {passes:.1} | {} |",
+            case.name,
+            filter.effort().unproven
         );
     }
 }

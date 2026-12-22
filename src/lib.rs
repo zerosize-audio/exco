@@ -67,6 +67,7 @@
 #![allow(clippy::return_self_not_must_use)] // lane arithmetic
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // `!(a < b)` sends a NaN the safe way
 
+mod check;
 mod circuit;
 mod excitation;
 mod field;
@@ -74,6 +75,7 @@ mod filter;
 mod halfband;
 mod ladder;
 mod projector;
+mod series;
 pub mod simd;
 mod stage;
 mod tableau;

@@ -6,7 +6,7 @@
 use crate::circuit::Pole;
 use crate::field::{Each, Field, Mask, bits};
 use crate::filter::all;
-use crate::simd::Pair;
+use crate::simd::{Nodes, Pair};
 use crate::tableau::{B, LAMBDA_IM, LAMBDA_RE};
 
 /// A complex number per eigenvalue.
@@ -92,6 +92,59 @@ impl Kind {
             Self::High => input - v,
             Self::Mixed(high) => F::pick(F::Each::mask(high), input - v, v),
         }
+    }
+
+    /// The same with one number for each voice.
+    #[cfg_attr(optimised, inline(always))]
+    pub fn pass<E: Each<L>, const L: usize>(self, input: E, v: E) -> E {
+        match self {
+            Self::Low => v,
+            Self::High => input - v,
+            Self::Mixed(high) => E::pick(E::mask(high), input - v, v),
+        }
+    }
+
+    /// What errors of the input and of the voltage come to behind the pole.
+    #[cfg_attr(optimised, inline(always))]
+    pub fn spread<E: Each<L>, const L: usize>(self, input: E, v: E) -> E {
+        match self {
+            Self::Low => v,
+            Self::High => input + v,
+            Self::Mixed(high) => E::pick(E::mask(high), input + v, v),
+        }
+    }
+}
+
+/// How one voice's signals add up, as matrices: the same as going from pole to pole with [`Kind`], for
+/// poles that share a vector.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Ways {
+    /// How much of each voltage there is in front of each pole, by columns, and how much of the loop's
+    /// input.
+    pub across: [Nodes; 4],
+    pub straight: Nodes,
+    /// How much of each voltage comes out of the last pole, by columns. All rows are the same.
+    pub out: [Nodes; 4],
+}
+
+impl Ways {
+    pub fn new(poles: [Pole; 4]) -> Self {
+        let mut ways = Self { across: [[0.0; 4]; 4], straight: [0.0; 4], out: [[0.0; 4]; 4] };
+        let (mut here, mut straight) = ([0.0; 4], 1.0);
+        for (p, pole) in poles.into_iter().enumerate() {
+            for q in 0..4 {
+                ways.across[q][p] = here[q];
+            }
+            ways.straight[p] = straight;
+            if pole == Pole::Low {
+                (here, straight) = ([0.0; 4], 0.0);
+                here[p] = 1.0;
+            } else {
+                here[p] = -1.0;
+            }
+        }
+        ways.out = here.map(|share| [share; 4]);
+        ways
     }
 }
 

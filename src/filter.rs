@@ -1,9 +1,11 @@
 //! The solver: four saturating cells in a saturating loop, as one continuous-time system.
 
+use crate::check::Step;
 use crate::circuit::{Circuit, Controls, Mix, Pole, feedback_sign};
 use crate::excitation::{Edge, Excitation};
-use crate::field::{Each, Field, Mask, bits};
-use crate::ladder::{Complex, Frozen, Kind, Miss, Slopes};
+use crate::field::{Abreast, Each, Field, Mask, bits};
+use crate::ladder::{Complex, Frozen, Kind, Miss, Slopes, Ways};
+use crate::series::Line;
 use crate::simd::{Job, Lanes, Nodes, Simd, run};
 use crate::stage::{Stage, Stages};
 use crate::tableau::{A, B, C, CONTINUE, END, FINE_B, FINE_C, REFINE, TO_MOMENTS};
@@ -24,10 +26,12 @@ pub struct Effort {
     pub steps: u64,
     /// Passes of the solver. Voices that are solved together all take as many as the slowest.
     pub passes: u64,
-    /// Steps that did not converge and were halved.
+    /// Steps that were not good enough and were tried again in two halves.
     pub halved: u64,
-    /// Steps of the smallest size that still did not converge. Their result is held to the
-    /// bound that every exact solution obeys.
+    /// Steps of the smallest size that did not pass the check of their accuracy, and had to do.
+    pub unproven: u64,
+    /// Those of them that did not even converge. Their result is held to the bound that every
+    /// exact solution obeys.
     pub guarded: u64,
 }
 
@@ -84,7 +88,10 @@ struct Parts<const L: usize> {
     pitch_hold: [f64; L],
     /// Square of the error at which the iteration ends.
     tolerance: [f64; L],
+    /// The circuit's smallest level.
+    smallest: [f64; L],
     kinds: [Kind; 4],
+    ways: [Ways; L],
     /// 0 for a disconnected pole, otherwise 1.
     connected: [[f64; L]; 4],
     /// 1 for a low-pass that is the only one beside high-passes, otherwise 0; and the number of those
@@ -133,7 +140,9 @@ impl<const L: usize> Parts<L> {
             compensation: finite.map(|c| c.compensation),
             pitch_hold: finite.map(|c| c.pitch_hold),
             tolerance: circuits.map(|c| (Self::TOLERANCE * c.smallest_level()).powi(2)),
+            smallest: circuits.map(|c| c.smallest_level()),
             kinds: [kind(0), kind(1), kind(2), kind(3)],
+            ways: wirings.map(|w| Ways::new(w.poles)),
             connected: [0, 1, 2, 3]
                 .map(|p| wirings.map(|w| f64::from(u8::from(w.poles[p] != Pole::Through)))),
             lone_low: [0, 1, 2, 3]
@@ -153,6 +162,17 @@ impl<const L: usize> Parts<L> {
             shallow: wirings.iter().fold(0, |points, w| points | w.shallow),
             shallow_points: [0, 1, 2, 3, 4].map(|i| wirings.map(|w| f64::from(w.shallow >> i & 1))),
         }
+    }
+
+    /// The loop's gain without its sign. A direct loop has none below 0: its equation at one instant
+    /// could then have several solutions.
+    #[cfg_attr(optimised, inline(always))]
+    fn loop_gain<F: Field<L>>(&self, controls: &Settings<L>) -> F::Each {
+        let gain = F::Each::load(&controls.resonance);
+        if self.any_direct {
+            return F::Each::pick(F::Each::mask(self.direct), gain.max(F::Each::splat(0.0)), gain);
+        }
+        gain
     }
 }
 
@@ -177,7 +197,10 @@ impl<const L: usize> Hold<L> {
     /// Takes in one step's means of `e²` and `e φ(e)`, averaged over about two turns of the pole.
     #[cfg_attr(optimised, inline(always))]
     fn observe<E: Each<L>>(&mut self, p: usize, mask: E::Mask, turn: E, square: E, work: E) {
-        let blend = turn / (turn + E::splat(2.0 * std::f64::consts::TAU));
+        let c = E::splat;
+        // `1 − exp(−x)`: with that, two steps count as much as one that is as long as both
+        let x = turn * c(0.5 / std::f64::consts::TAU);
+        let blend = x * (c(1.0) - x * (c(0.5) - x * (c(1.0 / 6.0) - x * c(1.0 / 24.0))));
         let (old_square, old_work) = (E::load(&self.square[p]), E::load(&self.work[p]));
         let (square, work) =
             (old_square + blend * (square - old_square), old_work + blend * (work - old_work));
@@ -432,7 +455,7 @@ struct Walk<'a> {
 }
 
 /// One step for each voice that has one to do.
-struct Legs<const L: usize> {
+pub(crate) struct Legs<const L: usize> {
     /// The voices that have, a bit for each, and those whose step cannot be made any shorter.
     going: u32,
     last_resort: u32,
@@ -465,8 +488,14 @@ impl<'a> Walk<'a> {
         let slope = b.abs() + 2.0 * c.abs() + 3.0 * d.abs();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let whole = (self.pace.max(self.pace_per_slope * slope) * span) as u32;
-        // a piece of no length has no steps
-        self.n = if span > 1e-12 { step_count(whole) } else { 0 };
+        // A piece of no length has no steps. Many steps get a number that comes close to the most when it
+        // is doubled, so that it is not stuck halfway.
+        self.n = match step_count(whole) {
+            _ if span <= 1e-12 => 0,
+            n if n > MAX_STEPS / 2 => MAX_STEPS,
+            n if n > MAX_STEPS / 4 => n.max(MAX_STEPS / 8 * 3),
+            n => n,
+        };
     }
 
     /// Notes the next step, if there is one before the tick's end, as that of `voice`. At an edge on
@@ -522,8 +551,12 @@ pub(crate) struct Solver<const L: usize> {
     hold: Hold<L>,
     /// Steps are cut so that no pole turns further than this (radians) in one.
     max_angle: f64,
+    /// The error that a step may have, as a part of the circuit's smallest level.
+    max_error: f64,
     /// How fast the saturators moved in the last step that are heard as they are.
     speed: [f64; L],
+    /// The fifth power of the number of steps that the last tick needed to be accurate enough.
+    strain: [f64; L],
     effort: [Effort; L],
 }
 
@@ -540,13 +573,16 @@ impl<const L: usize> Solver<L> {
             loop_in: [[0.0; L]; 4],
             hold: Hold::default(),
             max_angle: Filter::MAX_ANGLE,
+            max_error: Filter::MAX_ERROR,
             speed: [0.0; L],
+            strain: [0.0; L],
             effort: [Effort::default(); L],
         }
     }
 
     pub fn reset(&mut self, voice: usize) {
         self.trail.length[voice] = f64::NAN;
+        self.strain[voice] = 0.0;
         for p in 0..4 {
             self.v[p][voice] = 0.0;
             (self.hold.square[p][voice], self.hold.work[p][voice]) = (0.0, 0.0);
@@ -581,6 +617,12 @@ impl<const L: usize> Solver<L> {
 
     pub fn set_max_angle(&mut self, radians: f64) {
         self.max_angle = radians.clamp(0.05, 1.0);
+    }
+
+    pub fn set_max_error(&mut self, part: f64) {
+        // less than that would be about rounding
+        self.max_error = part.max(1e-10);
+        self.strain = [0.0; L];
     }
 
     pub fn circuit(&self, voice: usize) -> &Circuit {
@@ -680,6 +722,15 @@ impl<const L: usize> Solver<L> {
                 paces[l] *= bias(0).max(bias(1)).max(bias(2).max(bias(3)));
             }
         }
+        for l in 0..L {
+            // If the last tick needed more steps than that to be accurate, so will this one. A little
+            // more than it needed costs less than a step in vain.
+            const ROOM: f64 = 1.05;
+            let pace = paces[l] * (1.0 / ROOM);
+            if self.strain[l] > pace * pace * pace * pace * pace {
+                paces[l] = fifth_root(self.strain[l]) * ROOM;
+            }
+        }
         // what the input reaches directly may move by a little more in a step than a pole may turn
         let hurry = self.hurry::<F>(moves);
         let mut walks: [Walk<'_>; L] = std::array::from_fn(|l| Walk::new(x[l], paces[l], hurry[l]));
@@ -755,10 +806,27 @@ impl<const L: usize> Solver<L> {
 
         let (mut y, way) = cells.output(moves, &v, &mut now);
 
-        // What is heard as it comes has to be followed closely. A step that cannot be any shorter has to
-        // do as it is.
+        // What is heard as it comes has to be followed closely, and every step has to be accurate. One
+        // that cannot be any shorter has to do as it is.
         let followed = F::Each::bits(way.below(F::Each::splat(self.most_moved())));
-        let kept = legs.going & (converged & followed | legs.last_resort);
+        let mut good = legs.going & converged & followed;
+        if good != 0 && self.max_error < f64::INFINITY {
+            let mut voltages = Voltages { start: [[0.0; L]; 4], nodes: [[[0.0; L]; 4]; 4] };
+            for p in 0..4 {
+                (voltages.start[p], voltages.nodes[p]) = (start[p].store(), v[p].store());
+            }
+            let (accurate, bound) = F::judge(Judge { solver: self, legs, moves, voltages: &voltages });
+            let bound = F::Each::load(&bound);
+            good &= accurate;
+            // The bound grows with the fifth power of a step's length. Over that, it says how short the
+            // steps have to be while nothing changes much.
+            let square = length * length;
+            let limit = F::Each::load(&self.parts.smallest) * F::Each::splat(self.max_error);
+            let strain = bound / (limit * square * square * length);
+            let old = F::Each::load(&self.strain);
+            self.strain = F::Each::pick(F::Each::mask(good), strain, old).store();
+        }
+        let kept = legs.going & (good | legs.last_resort);
         let mut ends = [F::Each::splat(0.0); 4];
         for p in 0..4 {
             ends[p] = start[p] + v[p].dot(&END);
@@ -766,6 +834,7 @@ impl<const L: usize> Solver<L> {
         for l in 0..L {
             self.effort[l].passes += u64::from(legs.going >> l & 1) * u64::from(passes);
             self.effort[l].steps += u64::from(kept >> l & 1);
+            self.effort[l].unproven += u64::from((kept & !good) >> l & 1);
         }
         if kept & !converged != 0 {
             for l in 0..L {
@@ -849,6 +918,101 @@ impl<const L: usize> Solver<L> {
             let inside = bound + reach;
             input = if self.wirings[l].poles[p] == Pole::Low { inside } else { input + inside };
         }
+    }
+}
+
+/// What a step has made of each capacitor's voltage, voice by voice.
+pub(crate) struct Voltages<const L: usize> {
+    start: [[f64; L]; 4],
+    nodes: [[[f64; L]; 4]; 4],
+}
+
+/// The check of a step ([`Step::accurate`]), as a job of its own: it is long, and like this there is
+/// only one of it for each kind of vector.
+pub(crate) struct Judge<'a, const L: usize> {
+    solver: &'a Solver<L>,
+    legs: &'a Legs<L>,
+    moves: Moves<'a, L>,
+    voltages: &'a Voltages<L>,
+}
+
+impl Job for Judge<'_, 1> {
+    type Output = (u32, [f64; 1]);
+    #[cfg_attr(optimised, inline(always))]
+    fn run<S: Simd>(self) -> Self::Output {
+        self.answer::<S>()
+    }
+}
+
+impl Job for Judge<'_, 4> {
+    type Output = (u32, [f64; 4]);
+    #[cfg_attr(optimised, inline(always))]
+    fn run<S: Simd>(self) -> Self::Output {
+        self.answer::<Abreast<S>>()
+    }
+}
+
+impl<const L: usize> Judge<'_, L> {
+    /// The voices, a bit for each, whose step is certainly accurate, and the bounds of their errors
+    /// ([`Step::accurate`]).
+    #[cfg_attr(optimised, inline(always))]
+    fn answer<F: Field<L>>(self) -> (u32, [f64; L]) {
+        let Self { solver, legs, moves, voltages } = self;
+        let (parts, Moves { from, to, .. }) = (&solver.parts, moves);
+        let length = F::Each::load(&legs.length);
+        let half = length * F::Each::splat(0.5);
+        let middle = F::Each::load(&legs.at) + half;
+        // the same in blocks
+        let across = F::Each::splat(moves.length);
+        let (now, change) = (F::Each::splat(moves.begin) + middle * across, half * across);
+        let [a, b, c, d] = F::four_each(&legs.wave);
+        let per_input = F::Each::load(&parts.per_input);
+        let (two, three) = (F::Each::splat(2.0), F::Each::splat(3.0) * middle * d);
+        let wave = [
+            F::once((a + middle * (b + middle * (c + middle * d))) * per_input),
+            F::once(half * (b + middle * (two * c + three)) * per_input),
+            F::once(half * half * (c + three) * per_input),
+            F::once(half * half * half * d * per_input),
+        ];
+        let (gain, gain_to) = (F::Each::load(&from.gain), F::Each::load(&to.gain));
+        let (loop_, loop_to) = (parts.loop_gain::<F>(from), parts.loop_gain::<F>(to));
+        let (pole, pole_to) = (F::load(&from.pole), F::load(&to.pole));
+        let turned = F::load(&parts.connected) * F::each(length);
+        let mut hold = None;
+        if parts.held {
+            let (hold_from, hold_to) = (F::load(&solver.hold.from), F::load(&solver.hold.to));
+            hold = Some(line(hold_from, hold_to, F::each(middle), F::each(half), F::splat(1.0)));
+        }
+        let mut poles = [F::splat(0.0); 4];
+        for p in 0..4 {
+            poles[p] = F::load(&voltages.nodes[p]);
+        }
+        let step = Step::<F, L> {
+            kinds: parts.kinds,
+            ways: &parts.ways,
+            direct: if parts.any_direct { Some(F::Each::mask(parts.direct)) } else { None },
+            start: F::load(&voltages.start),
+            nodes: F::by_instant(poles),
+            wave,
+            gain: line_once::<F, L>(gain, gain_to, now, change, F::Each::load(&parts.input_ceiling)),
+            loop_: line_once::<F, L>(loop_, loop_to, now, change, F::Each::load(&parts.sign)),
+            feedback: F::once(F::Each::load(&parts.feedback_ceiling)),
+            per_feedback: F::once(F::Each::load(&parts.per_feedback)),
+            compensation: if parts.compensated {
+                Some(F::once(F::Each::load(&parts.compensation)))
+            } else {
+                None
+            },
+            turn: line(pole, pole_to, F::each(now), F::each(change), turned),
+            hold,
+            headroom: each(&parts.headroom),
+            per_headroom: each(&parts.per_headroom),
+            offset: F::load(&parts.offset),
+            rest: F::load(&parts.tanh_offset),
+        };
+        let limit = F::Each::load(&parts.smallest) * F::Each::splat(solver.max_error);
+        let (accurate, bound) = step.accurate(limit);
+        (accurate, bound.store())
     }
 }
 
@@ -971,7 +1135,8 @@ impl<'a, F: Field<L>, const L: usize, const PLAIN: bool> Cells<'a, F, L, PLAIN> 
             .mul_add(time, F::each(wave[0]));
         let input = (raw * each(&parts.per_input)).tanh()
             * ramp(block, &from.gain, &to.gain, F::Each::load(&parts.input_ceiling));
-        let loop_gain = ramp(block, &from.resonance, &to.resonance, F::Each::load(&parts.sign));
+        let sign = F::Each::load(&parts.sign);
+        let loop_gain = straight(block, parts.loop_gain::<F>(from), parts.loop_gain::<F>(to), sign);
         let mut flow_scale = [F::splat(0.0); 4];
         for p in 0..4 {
             let scale = length * F::Each::load(&parts.connected[p]) * F::Each::load(&parts.headroom);
@@ -1193,6 +1358,15 @@ impl<'a, F: Field<L>, const L: usize, const PLAIN: bool> Cells<'a, F, L, PLAIN> 
     }
 }
 
+/// The fifth root of a positive number, to within a hundredth.
+fn fifth_root(x: f64) -> f64 {
+    // a fifth of the exponent, and of the mantissa as if that were its logarithm
+    let y = f64::from_bits(x.to_bits() / 5 + (1023 << 52) / 5 * 4);
+    let square = y * y;
+    // one of Newton's steps
+    0.8 * y + 0.2 * x / (square * square)
+}
+
 /// A number for each voice, at all four nodes.
 #[cfg_attr(optimised, inline(always))]
 fn each<F: Field<L>, const L: usize>(x: &[f64; L]) -> F {
@@ -1202,8 +1376,34 @@ fn each<F: Field<L>, const L: usize>(x: &[f64; L]) -> F {
 /// The straight line with the values `from` at time 0 and `to` at time 1, times `scale`.
 #[cfg_attr(optimised, inline(always))]
 fn ramp<F: Field<L>, const L: usize>(time: F, from: &[f64; L], to: &[f64; L], scale: F::Each) -> F {
-    let (from, to) = (F::Each::load(from), F::Each::load(to));
+    straight(time, F::Each::load(from), F::Each::load(to), scale)
+}
+
+/// The same with numbers that are loaded already.
+#[cfg_attr(optimised, inline(always))]
+fn straight<F: Field<L>, const L: usize>(time: F, from: F::Each, to: F::Each, scale: F::Each) -> F {
     time.mul_add(F::each((to - from) * scale), F::each(from * scale))
+}
+
+/// The way from `from` to `to`, times `scale`, over a step whose middle is at `now` and whose end is
+/// `change` later.
+#[cfg_attr(optimised, inline(always))]
+fn line<F: Field<L>, const L: usize>(from: F, to: F, now: F, change: F, scale: F) -> Line<F> {
+    let rise = to - from;
+    Line { mid: rise.mul_add(now, from) * scale, half: rise * change * scale }
+}
+
+/// The same for what there is once for each voice.
+#[cfg_attr(optimised, inline(always))]
+fn line_once<F: Field<L>, const L: usize>(
+    from: F::Each,
+    to: F::Each,
+    now: F::Each,
+    change: F::Each,
+    scale: F::Each,
+) -> Line<F::Voice> {
+    let rise = to - from;
+    Line { mid: F::once((from + rise * now) * scale), half: F::once(rise * change * scale) }
 }
 
 /// How much of the output comes from some points of the ladder at most: `points` is 1 for those,
@@ -1252,6 +1452,8 @@ pub struct Filter {
 impl Filter {
     /// Default for [`Self::set_max_angle`].
     pub const MAX_ANGLE: f64 = 0.25;
+    /// Default for [`Self::set_max_error`]: −140 dB.
+    pub const MAX_ERROR: f64 = 1e-7;
 
     /// A filter with empty capacitors.
     #[must_use]
@@ -1277,9 +1479,20 @@ impl Filter {
     }
 
     /// Accuracy against cost: a step never turns a pole further than `radians`. Halving it lowers
-    /// the error at high cutoffs by about 48 dB.
+    /// the error at high cutoffs by about 48 dB. Above the default, [`Self::set_max_error`] takes over
+    /// and keeps most steps short.
     pub fn set_max_angle(&mut self, radians: f64) {
         self.solver.set_max_angle(radians);
+    }
+
+    /// How far the capacitors' voltages may be from the circuit's exact solution, at any instant of a
+    /// step that starts from it, as a part of the smallest finite level in [`Circuit`].
+    ///
+    /// Every step has to show that it is within that, or is cut in two. `proofs/StepBound.lean` proves
+    /// that what passes is right. [`f64::INFINITY`] does without the check, which saves a third to a half
+    /// of the time.
+    pub fn set_max_error(&mut self, part: f64) {
+        self.solver.set_max_error(part);
     }
 
     /// The fixed parts, as given.
@@ -1425,7 +1638,10 @@ mod tests {
                         signal = if poles[p] == Pole::Low { inside } else { signal + inside };
                     }
                 }
-                assert_eq!(f.effort().guarded, 0, "{poles:?}");
+                let effort = f.effort();
+                assert_eq!(effort.guarded, 0, "{poles:?}");
+                // not even this wild can keep many steps from being shown to be accurate
+                assert!(effort.unproven * 50 < effort.steps, "{poles:?}: {effort:?}");
                 assert!(out.iter().all(|m| m.is_finite()));
             }
         }
@@ -1449,10 +1665,9 @@ mod tests {
     #[test]
     fn a_step_balances_the_energy() {
         let mut f = Filter::new(Circuit::default(), [Pole::Low; 4]);
-        f.set_max_angle(0.8); // one step a tick
-        let c = Controls { pole: [0.7; 4], ..Controls::default() };
+        let c = Controls { pole: [0.1; 4], ..Controls::default() };
         let mut x = Excitation::default();
-        x.add_line(3.0, 1.5);
+        x.add_line(1.0, 0.8);
         for _ in 0..50 {
             let before = f.capacitors();
             f.tick(&x, &c, &c, &(), &mut [0.0; MOMENTS]);
@@ -1461,18 +1676,19 @@ mod tests {
                 let delivered: f64 = (0..4)
                     .map(|i| {
                         let input = if p == 0 {
-                            2.4 * ((3.0 - 1.5 * C[i]) / 2.4).tanh()
+                            2.4 * ((1.0 - 0.2 * C[i]) / 2.4).tanh()
                         } else {
                             trail.nodes[p - 1][i][0]
                         };
                         let v = trail.nodes[p][i][0];
-                        2.0 * B[i] * v * 0.7 * 2.0 * ((input - v) / 2.0).tanh()
+                        2.0 * B[i] * v * 0.1 * 2.0 * ((input - v) / 2.0).tanh()
                     })
                     .sum();
                 let stored = after[p] * after[p] - before[p] * before[p];
                 assert!((stored - delivered).abs() < 2e-6, "pole {p}: {stored} vs {delivered}");
             }
         }
+        assert_eq!(f.effort().steps, 50, "one step a tick");
     }
 
     /// The solver's frozen slopes only steer it: with and without hardware SIMD, and from any

@@ -98,6 +98,7 @@ fn against_brute_force(circuit: Circuit, poles: [Pole; 4], controls: Controls, s
         error += (a - b) * (a - b);
         level += b * b;
     }
+    assert_eq!(filter.effort().unproven, 0, "{poles:?}: {controls:?}");
     (10.0 * (error / level).log10(), (error / TICKS as f64).sqrt())
 }
 
@@ -136,6 +137,25 @@ fn driven_hard_it_follows_the_differential_equations() {
         println!("{poles:?} {mix:?} {cutoff} Hz, resonance {resonance}: {db:.1} dB");
         assert!(db < floor, "{poles:?}, {cutoff} Hz: {db:.1} dB");
     }
+}
+
+/// Steps are as long as the limit of their error allows, and as the poles allow without one.
+#[test]
+fn a_closer_limit_takes_more_steps() {
+    let controls = Controls { pole: [hz(9_000.0); 4], resonance: 3.5, ..Controls::default() };
+    let saw = Saw { period: 54.7, level: 1.2 };
+    let steps = [f64::INFINITY, Filter::MAX_ERROR, 1e-9].map(|part| {
+        let mut filter = Filter::new(MISMATCHED, LP);
+        filter.set_max_error(part);
+        let mut x = Excitation::default();
+        for n in 0..2_000 {
+            saw.tick(n, &mut x);
+            filter.tick(&x, &controls, &controls, &(), &mut [0.0; MOMENTS]);
+        }
+        assert_eq!(filter.effort().unproven, 0);
+        filter.effort().steps
+    });
+    assert!(steps[0] < steps[1] && steps[1] < steps[2] && steps[2] < 4 * steps[0], "{steps:?}");
 }
 
 /// Three high-passes far above a single low-pass: the loop's runaway is as slow as the low-pass, so

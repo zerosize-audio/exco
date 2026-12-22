@@ -16,7 +16,9 @@ causes. EXCO samples once, at the very end:
 1. **The oscillators hand over their waveform.** Each tick is a curve plus the edges of saws and pulses
    at their exact times. The saturating cells hear the same sharp edges as in a circuit.
 2. **The circuit is solved between the edges** by Gauss-Legendre collocation of order 8. All poles
-   and the loop are solved together, with no unit delay and no frequency warping.
+   and the loop are solved together, with no unit delay and no frequency warping. Every step works out how
+   far it can be from the exact solution, and is made shorter if that is more than −140 dB. A
+   [Lean proof](proofs/README.md#the-accuracy-of-a-step) shows that it is right about that.
 3. **What follows the filter runs in continuous time too.** A saturating VCA is evaluated at the solver's
    own nodes and needs no oversampling of its own.
 4. **One projection makes the samples.** It is the only place where the signal could alias.
@@ -99,7 +101,7 @@ let samples: [[f64; 2]; 4] = quartet.process(input.each_ref(), &[controls; 4], &
 ```
 
 Each voice keeps its own circuit, switches, controls, input and stage, and sounds as it would alone: the
-tests hold the two within 1e-9 of each other. The four take as many steps as the busiest of them, so put
+tests hold the two within 5e-8 of each other, or 1e-6 with pitch hold. The four take as many steps as the busiest of them, so put
 voices with similar cutoffs together if you can choose.
 
 How much that saves depends on the CPU. A `Voice` uses SIMD too, for the four instants of a step. With the
@@ -108,10 +110,9 @@ fills them. One tick of the lead sound below takes, for each voice:
 
 | CPU | `Voice` | `Quartet` |
 |---|---|---|
-| Apple silicon, in a virtual machine | 283 ns | 239 ns |
-| 2.3 GHz Xeon with AVX-512VL | 427 ns | 261 ns |
-| GitHub's x86-64 server | 552 ns | 334 ns |
-| GitHub's ARM server | 671 ns | 676 ns |
+| 2.3 GHz Xeon with AVX-512VL | 670 ns | 372 ns |
+| GitHub's x86-64 server | 1030 ns | 725 ns |
+| GitHub's ARM server | 1407 ns | 1210 ns |
 
 ### The parts
 
@@ -151,13 +152,13 @@ digital model of one does, and the higher it is, the closer the model gets. So e
 itself at 64 times the rate, with all its knobs in the same place. The difference holds everything that the
 sample rate does to the sound: aliasing, wrong tuning, a bent response and wrong distortion.
 
-![Left: distance from the own circuit against time per voice and sample. EXCO is at −208 dB, all others are between 0 and −63 dB, even oversampled 16 times. Right: how far the resonant peak drifts from the cutoff between 100 Hz and 16 kHz](docs/tradeoff.png)
+![Left: distance from the own circuit against time per voice and sample. EXCO is at −206 dB, all others are between 0 and −63 dB, even oversampled 16 times. Right: how far the resonant peak drifts from the cutoff between 100 Hz and 16 kHz](docs/tradeoff.png)
 
 Distance from its own circuit from 20 Hz to 20 kHz, in dB relative to the signal, for three saws:
 
 | filter | 220 Hz at 1.5 kHz | 1.76 kHz at 6 kHz | 3.52 kHz at 12 kHz | 4× oversampled | 16× oversampled |
 |---|---|---|---|---|---|
-| **EXCO** | **−211** | **−208** | **−215** | | |
+| **EXCO** | **−211** | **−206** | **−214** | | |
 | [DaisySP](https://github.com/electro-smith/DaisySP) `LadderFilter` | −51 | −32 | −22 | −68 / −50 / −44 | −81 / −63 / −58 |
 | [Surge XT](https://github.com/surge-synthesizer/sst-filters) Vintage Ladder | −39 | −22 | −15 | −53 / −36 / −30 | −67 / −50 / −45 |
 | [JUCE](https://github.com/juce-framework/JUCE) `LadderFilter` | −43 | −18 | −7 | −54 / −41 / −31 | −67 / −53 / −48 |
@@ -170,7 +171,7 @@ Distance from its own circuit from 20 Hz to 20 kHz, in dB relative to the signal
 
 | filter | 220 Hz at 1.5 kHz | 1.76 kHz at 6 kHz | 3.52 kHz at 12 kHz | 4× oversampled | 16× oversampled |
 |---|---|---|---|---|---|
-| **EXCO** | **−231** | **−228** | **−227** | | |
+| **EXCO** | **−225** | **−224** | **−219** | | |
 | VCV Fundamental | −75 | −71 | −67 | −121 / −126 / −130 | −115 / −121 / −124 |
 | Surge XT | −44 | −30 | −22 | −94 / −79 / −78 | −123 / −116 / −111 |
 | JUCE | −49 | −35 | −29 | −103 / −83 / −74 | −113 / −97 / −91 |
@@ -179,7 +180,7 @@ Distance from its own circuit from 20 Hz to 20 kHz, in dB relative to the signal
 | D'Angelo and Välimäki | −45 | −41 | oscillates | −98 / −98 / −119 | −291 / −304 / −310 |
 | FunDSP | −166 | −46 | −25 | −309 / −249 / −137 | −305 / −310 / −312 |
 
-![Spectra of a 1.76 kHz saw through a 6 kHz low-pass at 48 kHz. EXCO shows only harmonics down to −239 dB up to 20 kHz; VCV Fundamental has aliases up to −78 dB, JUCE to −40 dB and Surge XT to −34 dB](docs/spectra.png)
+![Spectra of a 1.76 kHz saw through a 6 kHz low-pass at 48 kHz. EXCO shows only harmonics down to −234 dB up to 20 kHz; VCV Fundamental has aliases up to −78 dB, JUCE to −40 dB and Surge XT to −34 dB](docs/spectra.png)
 
 *A 1.76 kHz saw into a 6 kHz low-pass, each filter at 48 kHz as shipped. The two orange lines above
 20 kHz in EXCO's spectrum are where the half-band filter has not closed yet.*
@@ -191,12 +192,14 @@ FunDSP's in two of the tests at 4×. Nobody can hear or record that difference: 
 EXCO is also the only one of the eight whose resonance stays where the knob puts it. From 100 Hz to 15 kHz
 its peak moves by 0.1 cents and its height by 0.3 dB.
 
-**What it costs.** At 48 kHz a sample takes 715 ns for a voice alone and 423 ns for one in a quartet, 3.4 and
-2.0 % of a core of a 2.3 GHz Xeon. As shipped, the others take 15 to 254 ns. If their accuracy is enough for
+**What it costs.** At 48 kHz a sample takes 1280 ns for a voice alone and 730 ns for one in a quartet, 6.1 and
+3.5 % of a core of a 2.3 GHz Xeon. As shipped, the others take 15 to 254 ns. If their accuracy is enough for
 your sound, that is the better deal: a filter can be far from its circuit and still sound good, and nothing
 here says which one sounds best.
 
-If EXCO is too slow, call `set_max_angle(0.8)`. High cutoffs then take about a third less time and alias more.
+Between a third and a half of that is the check of every step. If EXCO is too slow, call
+`set_max_error(f64::INFINITY)` to do without it. The figures in these tables hardly change, but nothing vouches for
+other settings any more. With `set_max_angle(0.8)` as well, high cutoffs take fewer steps and alias more.
 
 [`comparison/`](comparison) has the harness, the exact commits and the settings. No commercial plugin was
 measured.
@@ -208,19 +211,21 @@ its method: classical Runge-Kutta at 256 steps per tick, restarted at each edge.
 
 | signal | error | aliasing | a tick, alone | in a quartet |
 |---|---|---|---|---|
-| bass, 221 Hz into a 1 kHz low-pass | −201 dB | −223 dB | 186 ns | 107 ns |
-| driven, 221 Hz into a 2 kHz low-pass | −203 dB | −228 dB | 206 ns | 143 ns |
-| lead, 1.76 kHz into a 6 kHz low-pass | −203 dB | −222 dB | 427 ns | 261 ns |
-| top, 3.52 kHz into a 15 kHz low-pass | −201 dB | −209 dB | 661 ns | 386 ns |
-| two low and two high poles, 441 Hz at 4 kHz | −194 dB | −196 dB | 295 ns | 195 ns |
-| four high poles, 441 Hz at 2 kHz | −199 dB | −197 dB | 630 ns | 286 ns |
-| high-pass mix of a low-pass, 441 Hz at 2 kHz | −193 dB | −193 dB | 348 ns | 215 ns |
+| bass, 221 Hz into a 1 kHz low-pass | −201 dB | −223 dB | 267 ns | 145 ns |
+| driven, 221 Hz into a 2 kHz low-pass | −202 dB | −226 dB | 296 ns | 159 ns |
+| lead, 1.76 kHz into a 6 kHz low-pass | −203 dB | −217 dB | 670 ns | 372 ns |
+| top, 3.52 kHz into a 15 kHz low-pass | −202 dB | −206 dB | 1372 ns | 767 ns |
+| two low and two high poles, 441 Hz at 4 kHz | −199 dB | −216 dB | 533 ns | 318 ns |
+| four high poles, 441 Hz at 2 kHz | −200 dB | −198 dB | 1037 ns | 440 ns |
+| high-pass mix of a low-pass, 441 Hz at 2 kHz | −193 dB | −193 dB | 566 ns | 317 ns |
 
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example accuracy
 ```
 
-These are measurements of seven settings, and say nothing certain about any other.
+These are measurements of seven settings. What is certain about all others is in
+[What is proved](#what-is-proved): no step is off by more than −140 dB. The measured errors are far smaller,
+because a step's error is largest on the way and almost gone at its end.
 
 "Error" means distance from the equations in [MATH_SPEC.md](MATH_SPEC.md). How close those are to a
 given piece of hardware depends on the constants in `Circuit`, which have to be measured.
@@ -249,8 +254,18 @@ bounded for ever, for every setting of the switches and under any modulation. Fo
 they also show that the closed loop has only one solution. The integer code behind its loops and ring
 buffer is verified with Google Anneal on the compiler's own intermediate code.
 
-Not proved yet is how accurate it is. The figures on this page are measurements of the settings that they name.
-The [proofs' page](proofs/README.md) lists what else is open.
+**Every step is proved accurate as it is made.** The filter puts the curves of a step into the circuit's
+equations and works out a bound for their distance from the exact solution. A step that could be off by more than
+10⁻⁷ of the circuit's smallest level (−140 dB) at any instant is cut in two. The proof says that the bound holds
+for every circuit, every setting of the switches, every input and every movement of the controls. So the accuracy does
+not rest on having tried the right settings.
+
+It is about one step at a time and about real numbers. Rounding, what the errors of many steps add up to, and the
+way back to samples are measured, not proved. The [proofs' page](proofs/README.md) lists all that is open.
+
+Steps are cut down to 1/64 of a tick and no further. `Effort::unproven` counts those that did not pass even
+then. There were none in the measurements on this page. In a stress test that throws every control and a far too
+loud input about at random in every tick, up to 1 % of them are left.
 
 ## Where it comes from
 
