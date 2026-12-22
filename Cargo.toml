@@ -1,0 +1,26 @@
+[package]
+name = "exco"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Nonlinear four-pole synthesizer filter, solved in continuous time: exact edges, 8th-order collocation, one anti-aliasing projection"
+repository = "https://github.com/zerosize-audio/exco"
+readme = "README.md"
+keywords = ["audio", "dsp", "filter", "synthesizer", "vcf"]
+categories = ["multimedia::audio", "simulation"]
+include = ["/src", "/examples", "/tests", "/README.md", "/MATH_SPEC.md", "/CHANGELOG.md", "/LICENSE"]
+
+[lints.rust]
+warnings = "deny"
+
+[lints.rustdoc]
+all = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+manual_midpoint = "allow"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

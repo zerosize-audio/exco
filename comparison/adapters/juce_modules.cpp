@@ -1,0 +1,8 @@
+// The parts of JUCE that its ladder filter links against.
+#define JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED 1
+#define JUCE_STANDALONE_APPLICATION 0
+#define JUCE_USE_CURL 0
+#define JUCE_WEB_BROWSER 0
+#define JUCE_DISPLAY_SPLASH_SCREEN 0
+#define DONT_SET_USING_JUCE_NAMESPACE 1
+#include JUCE_MODULE
