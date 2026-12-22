@@ -78,10 +78,48 @@ pub const TO_MOMENTS: [Nodes; 4] = [
     [0.173_927_422_568_726_93, 0.149_775_219_155_893_68, 0.106_501_608_403_782_3, 0.053_003_857_628_849_61],
 ];
 
+/// Nodes and weights of the 8-point Gauss rule, for integrating a step's output against the Legendre
+/// polynomials of the tick: exact for polynomials up to degree 15.
+pub const FINE_C: [Nodes; 2] = [
+    [0.019_855_071_751_231_884, 0.101_666_761_293_186_64, 0.237_233_795_041_835_5, 0.408_282_678_752_175_1],
+    [0.591_717_321_247_825, 0.762_766_204_958_164_5, 0.898_333_238_706_813_4, 0.980_144_928_248_768_1],
+];
+pub const FINE_B: [Nodes; 2] = [
+    [0.050_614_268_145_188_13, 0.111_190_517_226_687_24, 0.156_853_322_938_943_63, 0.181_341_891_689_181],
+    [0.181_341_891_689_181, 0.156_853_322_938_943_63, 0.111_190_517_226_687_24, 0.050_614_268_145_188_13],
+];
+
+/// Values at the fine nodes of the cubic through the values at [`C`].
+pub const REFINE: [[Nodes; 4]; 2] = {
+    let mut refine = [[[0.0; 4]; 4]; 2];
+    let mut half = 0;
+    while half < 2 {
+        let mut j = 0;
+        while j < 4 {
+            let mut i = 0;
+            while i < 4 {
+                let (mut value, mut m) = (1.0, 0);
+                while m < 4 {
+                    if m != j {
+                        value *= (FINE_C[half][i] - C[m]) / (C[j] - C[m]);
+                    }
+                    m += 1;
+                }
+                refine[half][j][i] = value;
+                i += 1;
+            }
+            j += 1;
+        }
+        half += 1;
+    }
+    refine
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simd::{Lanes, Simd, portable::Portable};
+    use crate::field::Field;
+    use crate::simd::{Simd, portable::Portable};
 
     fn mul(m: &[Nodes; 4], x: Nodes) -> Nodes {
         Portable::new(x).columns(m).to_array()
@@ -103,6 +141,22 @@ mod tests {
                 let q: f64 = (0..4).map(|j| A[j][i] * power(C[j], k)).sum();
                 let exact = power(C[i], k + 1) / f64::from(k + 1);
                 assert!((q - exact).abs() < 1e-15, "stage {i}, degree {k}");
+            }
+        }
+    }
+
+    /// The fine rule integrates what it should, and the cubic through four values is that cubic.
+    #[test]
+    fn the_fine_rule_is_exact_and_so_is_the_refinement() {
+        for k in 0..16 {
+            let q: f64 = (0..8).map(|i| FINE_B[i / 4][i % 4] * power(FINE_C[i / 4][i % 4], k)).sum();
+            assert!((q - 1.0 / f64::from(k + 1)).abs() < 1e-15, "degree {k}");
+        }
+        for k in 0..4 {
+            for (matrix, nodes) in REFINE.iter().zip(FINE_C) {
+                for (value, c) in mul(matrix, C.map(|c| power(c, k))).iter().zip(nodes) {
+                    assert!((value - power(c, k)).abs() < 1e-14, "degree {k} at {c}");
+                }
             }
         }
     }

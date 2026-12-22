@@ -69,6 +69,7 @@
 
 mod circuit;
 mod excitation;
+mod field;
 mod filter;
 mod halfband;
 mod ladder;
@@ -76,6 +77,7 @@ mod projector;
 pub mod simd;
 mod stage;
 mod tableau;
+mod tanh;
 #[doc(hidden)]
 pub mod verify_targets;
 mod voice;
@@ -86,7 +88,7 @@ pub use filter::{Effort, Filter, MAX_STEPS, MOMENTS, Moments};
 pub use halfband::Halfband;
 pub use projector::Projector;
 pub use stage::{Stage, Vca};
-pub use voice::Voice;
+pub use voice::{Quartet, Voice};
 
 /// Compiles and runs the README's example.
 #[cfg(doctest)]

@@ -37,6 +37,8 @@ pub struct Reference {
     pub circuit: Circuit,
     pub poles: [Pole; 4],
     pub controls: Controls,
+    /// Steps per tick. The error falls with the fourth power: 64 are enough for −160 dB or so.
+    pub steps: f64,
 }
 
 impl Reference {
@@ -68,7 +70,7 @@ impl Reference {
         }
         // bisection on the monotone direct loop
         let (mut low, mut high) = (x - 20.0, x + 20.0);
-        for _ in 0..80 {
+        for _ in 0..58 {
             let u = 0.5 * (low + high);
             if excess(u) < 0.0 { low = u } else { high = u }
         }
@@ -93,11 +95,11 @@ impl Reference {
         self.circuit.output_ceiling * (mixed / self.circuit.output_ceiling).tanh()
     }
 
-    /// Classical Runge–Kutta with steps of 1/64 tick between the edges, moments by Simpson's rule.
+    /// Classical Runge–Kutta between the edges, moments by Simpson's rule.
     pub fn tick(&self, x: &Excitation, v: &mut [f64; 4], out: &mut Moments) {
         let mut begin = 0.0;
         for end in x.edges().iter().map(|e| e.t).chain([1.0]) {
-            let steps = ((end - begin) * 64.0f64).ceil().max(1.0);
+            let steps = ((end - begin) * self.steps).ceil().max(1.0);
             let h = (end - begin) / steps;
             // just inside the piece, so that both ends see its own side of an edge
             let inside = |t: f64| x.value(t.min(end - 1e-13).max(begin + 1e-13));

@@ -1,6 +1,7 @@
 //! What follows the filter, still in continuous time.
 
-use crate::simd::{Simd, tanh};
+use crate::simd::{Job, Nodes, Simd, run, tanh};
+use crate::tanh::of_offset;
 
 /// A memoryless circuit behind the filter, such as a saturating VCA or a wave shaper.
 ///
@@ -29,6 +30,53 @@ pub trait Stage {
     /// Four instants are computed at once. Mark it `#[inline(always)]`, or the arithmetic turns
     /// into function calls.
     fn apply<S: Simd>(&self, time: S, y: S) -> S;
+
+    /// Whether the output is the input, so that there is nothing to call.
+    #[doc(hidden)]
+    fn is_nothing(&self) -> bool {
+        false
+    }
+}
+
+/// The stages of `L` voices behind one pointer. That way the solver need not know their type, and is
+/// compiled once, in this crate, instead of again for every stage of every crate that uses it.
+pub(crate) trait Stages<const L: usize> {
+    /// Whether the outputs are the inputs, so that there is nothing to call.
+    fn are_nothing(&self) -> bool;
+
+    /// Replaces the filters' outputs `y` at a step's four instants by the stages', for the voices in
+    /// `which` (a bit for each).
+    fn shape(&self, which: u32, time: &[Nodes; L], y: &mut [Nodes; L]);
+}
+
+impl<T: Stage, const L: usize> Stages<L> for [T; L] {
+    fn are_nothing(&self) -> bool {
+        self.iter().all(Stage::is_nothing)
+    }
+
+    fn shape(&self, which: u32, time: &[Nodes; L], y: &mut [Nodes; L]) {
+        run(Shape { stages: self, which, time, y });
+    }
+}
+
+/// [`Stages::shape`].
+struct Shape<'a, T, const L: usize> {
+    stages: &'a [T; L],
+    which: u32,
+    time: &'a [Nodes; L],
+    y: &'a mut [Nodes; L],
+}
+
+impl<T: Stage, const L: usize> Job for Shape<'_, T, L> {
+    type Output = ();
+    #[inline(always)]
+    fn run<S: Simd>(self) {
+        for l in 0..L {
+            if self.which >> l & 1 != 0 {
+                self.y[l] = self.stages[l].apply(S::new(self.time[l]), S::new(self.y[l])).to_array();
+            }
+        }
+    }
 }
 
 impl Stage for () {
@@ -36,9 +84,17 @@ impl Stage for () {
     fn apply<S: Simd>(&self, _time: S, y: S) -> S {
         y
     }
+
+    fn is_nothing(&self) -> bool {
+        true
+    }
 }
 
 impl<T: Stage> Stage for &T {
+    fn is_nothing(&self) -> bool {
+        (**self).is_nothing()
+    }
+
     #[inline(always)]
     fn apply<S: Simd>(&self, time: S, y: S) -> S {
         (**self).apply(time, y)
@@ -46,23 +102,13 @@ impl<T: Stage> Stage for &T {
 }
 
 impl<A: Stage, B: Stage> Stage for (A, B) {
+    fn is_nothing(&self) -> bool {
+        self.0.is_nothing() && self.1.is_nothing()
+    }
+
     #[inline(always)]
     fn apply<S: Simd>(&self, time: S, y: S) -> S {
         self.1.apply(time, self.0.apply(time, y))
-    }
-}
-
-/// `stage`, for one of several equal parts of a block.
-pub(crate) struct Part<'a, T> {
-    pub stage: &'a T,
-    pub begin: f64,
-    pub length: f64,
-}
-
-impl<T: Stage> Stage for Part<'_, T> {
-    #[inline(always)]
-    fn apply<S: Simd>(&self, time: S, y: S) -> S {
-        self.stage.apply(time.mul_add(S::splat(self.length), S::splat(self.begin)), y)
     }
 }
 
@@ -92,7 +138,7 @@ impl Vca {
             input_over_output: input_ceiling / output_ceiling,
             output_ceiling,
             offset,
-            tanh_offset: offset.tanh(),
+            tanh_offset: of_offset(offset),
             from: 0.0,
             to: 0.0,
         }

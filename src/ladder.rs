@@ -1,37 +1,34 @@
 //! The linear system of one Newton pass.
 //!
-//! Four poles at four nodes make 16 equations. In the eigenvectors of the Gauss matrix they fall
+//! Four poles at four instants make 16 equations. In the eigenvectors of the Gauss matrix they fall
 //! apart into two complex ladders of four poles, each closed by one scalar equation.
 
-use crate::simd::{Nodes, Pair, Simd};
-use crate::tableau::{B, FROM_EIGEN, INTO_EIGEN, LAMBDA_IM, LAMBDA_RE};
+use crate::circuit::Pole;
+use crate::field::{Each, Field, Mask, bits};
+use crate::filter::all;
+use crate::simd::Pair;
+use crate::tableau::{B, LAMBDA_IM, LAMBDA_RE};
 
 /// A complex number per eigenvalue.
 #[derive(Clone, Copy)]
-struct Complex<P> {
-    re: P,
-    im: P,
+pub(crate) struct Complex<P> {
+    pub re: P,
+    pub im: P,
 }
 
 impl<P: Pair> Complex<P> {
-    #[inline(always)]
-    fn load<S: Simd<Half = P>>(x: &Nodes) -> Self {
-        let (re, im) = S::new(*x).split();
-        Self { re, im }
+    #[cfg_attr(optimised, inline(always))]
+    pub fn splat(x: f64) -> Self {
+        Self { re: P::splat(x), im: P::splat(0.0) }
     }
 
-    #[inline(always)]
-    fn store<S: Simd<Half = P>>(self) -> Nodes {
-        S::join(self.re, self.im).to_array()
-    }
-
-    #[inline(always)]
+    #[cfg_attr(optimised, inline(always))]
     fn times(self, b: Self) -> Self {
         Self { re: self.im.neg_mul_add(b.im, self.re * b.re), im: self.im.mul_add(b.re, self.re * b.im) }
     }
 
     /// `self · b + c`
-    #[inline(always)]
+    #[cfg_attr(optimised, inline(always))]
     fn times_plus(self, b: Self, c: Self) -> Self {
         Self {
             re: self.im.neg_mul_add(b.im, self.re.mul_add(b.re, c.re)),
@@ -39,163 +36,261 @@ impl<P: Pair> Complex<P> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(optimised, inline(always))]
+    fn plus(self, b: Self) -> Self {
+        Self { re: self.re + b.re, im: self.im + b.im }
+    }
+
+    #[cfg_attr(optimised, inline(always))]
     fn minus(self, b: Self) -> Self {
         Self { re: self.re - b.re, im: self.im - b.im }
     }
 
-    #[inline(always)]
+    #[cfg_attr(optimised, inline(always))]
     fn inverse(self) -> Self {
         let size = self.re.mul_add(self.re, self.im * self.im).recip();
         Self { re: self.re * size, im: P::splat(0.0) - self.im * size }
     }
 
-    /// `1 − self`
-    #[inline(always)]
-    fn complement(self) -> Self {
-        Self { re: P::splat(1.0) - self.re, im: P::splat(0.0) - self.im }
-    }
-
-    #[inline(always)]
+    #[cfg_attr(optimised, inline(always))]
     fn scaled(self, k: P) -> Self {
         Self { re: self.re * k, im: self.im * k }
     }
+
+    #[cfg_attr(optimised, inline(always))]
+    fn pick<F: Field<L, Pair = P>, const L: usize>(mask: Mask<F, L>, a: Self, b: Self) -> Self {
+        Self { re: F::pick_pair(mask, a.re, b.re), im: F::pick_pair(mask, a.im, b.im) }
+    }
 }
 
-/// Slopes of the saturators, averaged over a step.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Slopes {
-    /// Of each cell, times its pole's angle.
-    cell: [f64; 4],
-    /// Of the resonance amplifier, times the loop gain.
-    loop_: f64,
-    direct: bool,
+/// What a pole passes on to the next one, for all voices of a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Its capacitor's voltage.
+    Low,
+    /// The rest of its input. A disconnected pole is one of these: with no current its capacitor
+    /// stays at 0, and the rest of its input is all of it.
+    High,
+    /// Each voice its own: a bit is set for the rest of the input.
+    Mixed(u32),
 }
 
-impl Slopes {
-    #[inline(always)]
-    pub fn read<S: Simd>(direct: bool, rate: &[S; 4], t: &[S; 4], loop_gain: S, loop_t: S) -> Self {
-        let one = S::splat(1.0);
-        let mut cell = [0.0; 4];
-        for p in 0..4 {
-            cell[p] = (rate[p] * (one - t[p] * t[p])).dot(&B);
+impl Kind {
+    pub fn new<const L: usize>(poles: [Pole; L]) -> Self {
+        match bits(poles.map(|p| p != Pole::Low)) {
+            0 => Self::Low,
+            high if high == all::<L>() => Self::High,
+            high => Self::Mixed(high),
         }
-        let own = loop_gain * (one - loop_t * loop_t);
-        // with a direct loop the feedback at each node already answers itself
-        let loop_ = if direct { (own / (one - own)).dot(&B) } else { own.dot(&B) };
-        Self { cell, loop_, direct }
     }
 
-    /// Whether a matrix frozen at `other` still converges about as fast.
-    #[inline(always)]
-    pub fn near(&self, other: &Self) -> bool {
-        const ENOUGH: f64 = 0.01;
-        let mut gap = (self.loop_ - other.loop_).abs() / (1.0 + self.loop_.abs());
+    /// The pole's output for its input and its capacitor's voltage.
+    #[cfg_attr(optimised, inline(always))]
+    pub fn output<F: Field<L>, const L: usize>(self, input: F, v: F) -> F {
+        match self {
+            Self::Low => v,
+            Self::High => input - v,
+            Self::Mixed(high) => F::pick(F::Each::mask(high), input - v, v),
+        }
+    }
+}
+
+/// Slopes of the saturators, averaged over a step: of each cell, times its pole's angle, and of the
+/// resonance amplifier, times the loop gain.
+#[derive(Clone, Copy)]
+pub(crate) struct Slopes<E> {
+    pub cell: [E; 4],
+    pub loop_: E,
+}
+
+impl<E> Slopes<E> {
+    /// Slopes from the values at the four instants. `direct` tells the voices whose input goes
+    /// straight round the loop.
+    #[cfg_attr(optimised, inline(always))]
+    pub fn read<F: Field<L, Each = E>, const L: usize>(
+        flow_scale: &[F; 4],
+        per_headroom: F::Each,
+        t: &[F; 4],
+        loop_gain: F,
+        loop_t: F,
+        direct: Option<Mask<F, L>>,
+    ) -> Self
+    where
+        E: Each<L>,
+    {
+        let one = F::splat(1.0);
+        let mut cell = [E::splat(0.0); 4];
+        for p in 0..4 {
+            cell[p] = (flow_scale[p] * (one - t[p] * t[p])).dot(&B) * per_headroom;
+        }
+        let mut own = loop_gain * (one - loop_t * loop_t);
+        if let Some(direct) = direct {
+            // with a direct loop the feedback at each instant already answers itself
+            own = F::pick(direct, own / (one - own), own);
+        }
+        Self { cell, loop_: own.dot(&B) }
+    }
+
+    /// Voices for which a matrix made for `other` still converges about as fast.
+    #[cfg_attr(optimised, inline(always))]
+    pub fn near<const L: usize>(&self, other: &Self) -> E::Mask
+    where
+        E: Each<L>,
+    {
+        let enough = E::splat(0.01);
+        let mut gap = E::splat(0.0);
         for p in 0..4 {
             gap = gap.max((self.cell[p] - other.cell[p]).abs());
         }
-        // `false` for the NaN of an empty matrix
-        gap < ENOUGH
+        let loop_gap = (self.loop_ - other.loop_).abs();
+        E::both(gap.below(enough), loop_gap.below(enough * (E::splat(1.0) + self.loop_.abs())))
     }
 }
 
-/// The linearised step in eigen-coordinates. The 16 × 16 system falls apart into two complex
-/// ladders of four poles, each closed by one scalar equation.
+/// The linearised step in eigen-coordinates.
 ///
-/// Freezing the slopes affects how fast the iteration converges, and not what it converges to.
-/// So does keeping a matrix from an earlier step.
+/// Freezing the slopes affects how fast the iteration converges, and not what it converges to. So
+/// does keeping a matrix from an earlier step.
+///
+/// A complex number is stored as two real parts, then two imaginary parts, for each voice. `s` is a
+/// cell's slope and `λ` an eigenvalue.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Frozen {
-    pub slopes: Slopes,
-    /// `1 / (1 + λ s_p)`: what remains of a cell's own error. Complex numbers are stored as two
-    /// real parts, then two imaginary parts.
-    pivot: [Nodes; 4],
-    /// How the loop's input reaches each pole through those before it.
-    reach: [Nodes; 4],
-    /// Loop input per loop output, with the loop closed.
-    close: Nodes,
+pub(crate) struct Frozen<const L: usize> {
+    cell: [[f64; L]; 4],
+    loop_: [f64; L],
+    /// `1 / (1 + λs)`: what remains of a cell's own error.
+    pivot: [[[f64; L]; 4]; 4],
+    /// `λ / (1 + λs)`: the same for an error in its current.
+    turned: [[[f64; L]; 4]; 4],
+    /// What a pole passes on of its input.
+    through: [[[f64; L]; 4]; 4],
+    /// What reaches the output of each pole of the loop's input.
+    reach: [[[f64; L]; 4]; 4],
+    /// Loop input per output of the open ladder, with the loop closed.
+    close: [[f64; L]; 4],
 }
 
-impl Default for Frozen {
+impl<const L: usize> Default for Frozen<L> {
     fn default() -> Self {
-        let slopes = Slopes { cell: [f64::NAN; 4], loop_: f64::NAN, direct: false };
-        Self { slopes, pivot: [[0.0; 4]; 4], reach: [[0.0; 4]; 4], close: [0.0; 4] }
+        // slopes that no step comes near
+        const NONE: f64 = 1e9;
+        let zero = [[0.0; L]; 4];
+        Self {
+            cell: [[NONE; L]; 4],
+            loop_: [NONE; L],
+            pivot: [zero; 4],
+            turned: [zero; 4],
+            through: [zero; 4],
+            reach: [zero; 4],
+            close: zero,
+        }
     }
 }
 
-impl Frozen {
-    /// Runs through the ladder once to see how the loop's input reaches each pole, then closes it.
+/// The errors of the 16 equations, in eigen-coordinates.
+pub(crate) enum Miss<P> {
+    /// Of each voltage.
+    Voltage([Complex<P>; 4]),
+    /// Of each cell's current: the method's matrix is still to be applied.
+    Current([Complex<P>; 4]),
+}
+
+impl<const L: usize> Frozen<L> {
+    /// The slopes it is made for.
+    #[cfg_attr(optimised, inline(always))]
+    pub fn slopes<F: Field<L>>(&self) -> Slopes<F::Each> {
+        let mut cell = [F::Each::splat(0.0); 4];
+        for p in 0..4 {
+            cell[p] = F::Each::load(&self.cell[p]);
+        }
+        Slopes { cell, loop_: F::Each::load(&self.loop_) }
+    }
+
+    /// Makes the matrix for `slopes`.
     ///
-    /// Of a change of its input, a cell with slope `s` passes `λ s / (1 + λ s)` on as a low-pass
-    /// and `1 / (1 + λ s)`, its pivot, as a high-pass. With `R` the product of all four, the loop's
-    /// input answers its output by `κ / (1 − κ R)`.
+    /// Runs through the ladder once to see how the loop's input reaches each pole, then closes it. Of
+    /// a change of its input, a cell with slope `s` passes `λ s / (1 + λ s)` on as a low-pass and
+    /// `1 / (1 + λ s)`, its pivot, as a high-pass. With `R` the product of all four, the loop's input
+    /// answers its output by `κ / (1 − κ R)`.
     ///
     /// `κ` is the loop's slope. If the loop is direct, [`Slopes::read`] has averaged `κ / (1 − κ)`
     /// in its place, the slope with the instant feedback already in it, and `x / (1 + x)` turns
     /// that back into `κ`.
-    #[inline(always)]
-    pub fn new<S: Simd>(high: [bool; 4], slopes: Slopes) -> Self {
-        let (lambda_re, lambda_im) = (S::Half::new(LAMBDA_RE), S::Half::new(LAMBDA_IM));
-        let mut frozen = Self { slopes, ..Self::default() };
-        let mut reach = Complex { re: S::Half::splat(1.0), im: S::Half::splat(0.0) };
+    #[cfg_attr(optimised, inline(always))]
+    pub fn renew<F: Field<L>>(
+        &mut self,
+        kinds: [Kind; 4],
+        direct: Option<Mask<F, L>>,
+        slopes: Slopes<F::Each>,
+    ) {
+        let one = F::Each::splat(1.0);
+        let lambda = Complex { re: F::Pair::new(LAMBDA_RE), im: F::Pair::new(LAMBDA_IM) };
+        let mut reach = Complex::splat(1.0);
         for p in 0..4 {
-            let slope = S::Half::splat(slopes.cell[p]);
-            let pivot = Complex { re: lambda_re.mul_add(slope, S::Half::splat(1.0)), im: lambda_im * slope }
+            let slope = F::both(slopes.cell[p]);
+            let pivot = Complex { re: lambda.re.mul_add(slope, F::Pair::splat(1.0)), im: lambda.im * slope }
                 .inverse();
-            frozen.pivot[p] = pivot.store::<S>();
-            frozen.reach[p] = reach.store::<S>();
-            reach = reach.times(if high[p] { pivot } else { pivot.complement() });
+            let turned = lambda.times(pivot);
+            let low = turned.scaled(slope);
+            let through = match kinds[p] {
+                Kind::Low => low,
+                Kind::High => pivot,
+                Kind::Mixed(high) => Complex::pick::<F, L>(F::Each::mask(high), pivot, low),
+            };
+            reach = if p == 0 { through } else { reach.times(through) };
+            self.cell[p] = slopes.cell[p].store();
+            self.pivot[p] = F::store_complex(pivot);
+            self.turned[p] = F::store_complex(turned);
+            self.through[p] = F::store_complex(through);
+            self.reach[p] = F::store_complex(reach);
         }
         let own = slopes.loop_;
-        let kappa = S::Half::splat(if slopes.direct { own / (1.0 + own) } else { own });
-        frozen.close = reach.scaled(kappa).complement().inverse().scaled(kappa).store::<S>();
-        frozen
-    }
-}
-
-/// [`Frozen`], loaded.
-pub(crate) struct Ladder<S: Simd> {
-    pivot: [Complex<S::Half>; 4],
-    reach: [Complex<S::Half>; 4],
-    close: Complex<S::Half>,
-}
-
-impl<S: Simd> Ladder<S> {
-    #[inline(always)]
-    pub fn load(frozen: &Frozen) -> Self {
-        let close = Complex::load::<S>(&frozen.close);
-        let (mut pivot, mut reach) = ([close; 4], [close; 4]);
-        for p in 0..4 {
-            pivot[p] = Complex::load::<S>(&frozen.pivot[p]);
-            reach[p] = Complex::load::<S>(&frozen.reach[p]);
-        }
-        Self { pivot, reach, close }
+        let kappa = F::both(match direct {
+            Some(direct) => F::Each::pick(direct, own / (one + own), own),
+            None => own,
+        });
+        let close = Complex::splat(1.0).minus(reach.scaled(kappa)).inverse().scaled(kappa);
+        self.loop_ = own.store();
+        self.close = F::store_complex(close);
     }
 
-    /// Newton correction for the voltages from the cells' errors.
-    #[inline(always)]
-    pub fn solve(&self, high: [bool; 4], miss: &[S; 4]) -> [S; 4] {
-        let zero = Complex { re: S::Half::splat(0.0), im: S::Half::splat(0.0) };
-        // Each cell's own correction, and what it does to its successors along the open ladder.
-        let (mut own, mut open) = ([zero; 4], [zero; 4]);
-        let mut signal = zero;
+    /// Newton correction for the voltages.
+    #[cfg_attr(optimised, inline(always))]
+    pub fn solve<F: Field<L>>(&self, kinds: [Kind; 4], miss: &Miss<F::Pair>) -> [F; 4] {
+        let (miss, weight) = match miss {
+            Miss::Voltage(miss) => (miss, &self.pivot),
+            Miss::Current(miss) => (miss, &self.turned),
+        };
+        // What the errors do along the open ladder: at the output of each pole.
+        let zero = Complex::splat(0.0);
+        let mut open = [zero; 4];
         for p in 0..4 {
-            let (re, im) = miss[p].columns(&INTO_EIGEN).split();
-            own[p] = Complex { re, im }.times(self.pivot[p]);
-            open[p] = signal;
-            signal = if high[p] {
-                self.pivot[p].times(signal).minus(own[p])
-            } else {
-                self.pivot[p].complement().times_plus(signal, own[p])
+            let own = miss[p].times(F::load_complex(&weight[p]));
+            // the first pole's input comes with the loop, below
+            let passed = if p == 0 { zero } else { open[p - 1].times(F::load_complex(&self.through[p])) };
+            open[p] = match kinds[p] {
+                Kind::Low if p == 0 => own,
+                Kind::Low => passed.plus(own),
+                Kind::High => passed.minus(own),
+                Kind::Mixed(mask) => {
+                    Complex::pick::<F, L>(F::Each::mask(mask), passed.minus(own), passed.plus(own))
+                }
             };
         }
-        // Closing the loop adds the same input to all, as far as it reaches.
-        let input = self.close.times(signal);
-        let mut update = [S::splat(0.0); 4];
+        // Closing the loop adds the same input to all, as far as it reaches. A low-pass puts out its
+        // capacitor's voltage, a high-pass what that leaves of its input.
+        let input = open[3].times(F::load_complex(&self.close));
+        let mut signal = input;
+        let mut update = [F::splat(0.0); 4];
         for p in 0..4 {
-            let signal = self.reach[p].times_plus(input, open[p]);
-            let dv = self.pivot[p].complement().times_plus(signal, own[p]);
-            update[p] = S::join(dv.re, dv.im).columns(&FROM_EIGEN);
+            let output = input.times_plus(F::load_complex(&self.reach[p]), open[p]);
+            let dv = match kinds[p] {
+                Kind::Low => output,
+                Kind::High => signal.minus(output),
+                Kind::Mixed(mask) => Complex::pick::<F, L>(F::Each::mask(mask), signal.minus(output), output),
+            };
+            update[p] = F::from_eigen(dv);
+            signal = output;
         }
         update
     }

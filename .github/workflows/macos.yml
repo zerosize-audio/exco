@@ -1,0 +1,31 @@
+# Apart from the rest: GitHub is short of Apple machines, and a job that never gets one after 15 minutes
+# would count as a failure of the code. The same NEON code is tested on Linux in ci.yml.
+name: macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (macos-arm64)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
+      # accuracy and cost on this machine, for the log
+      - run: cargo run --release --example accuracy -- 64

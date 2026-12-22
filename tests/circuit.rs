@@ -59,7 +59,7 @@ fn small_signals_see_the_analog_transfer_function_in_every_wiring() {
                     y.push(s);
                 }
             }
-            let reference = Reference { circuit, poles, controls };
+            let reference = Reference { circuit, poles, controls, steps: 64.0 };
             for harmonic in [1usize, 2, 5, 13, 40, 77, 100] {
                 let w = TAU * harmonic as f64 / PERIOD as f64;
                 // sample n is the output at n + 1 − 16
@@ -83,7 +83,7 @@ fn small_signals_see_the_analog_transfer_function_in_every_wiring() {
 /// Root-mean-square difference: in dB below the reference's level, and in volts.
 fn against_brute_force(circuit: Circuit, poles: [Pole; 4], controls: Controls, saw: Saw) -> (f64, f64) {
     const TICKS: usize = 6_000;
-    let reference = Reference { circuit, poles, controls };
+    let reference = Reference { circuit, poles, controls, steps: 64.0 };
     let mut filter = Filter::new(circuit, poles);
     let (mut ours, mut exact) = (Projector::new(), Projector::new());
     let mut v = [0.0; 4];
@@ -138,7 +138,6 @@ fn driven_hard_it_follows_the_differential_equations() {
     }
 }
 
-/// The same circuit in units a thousand times smaller gives the same signal, to the last digits.
 /// Three high-passes far above a single low-pass: the loop's runaway is as slow as the low-pass, so
 /// even the highest resonance needs no more steps than the poles themselves.
 #[test]
@@ -152,7 +151,7 @@ fn a_slow_low_pass_makes_a_loop_cheap_and_keeps_it_exact() {
         let controls = Controls { pole, resonance: 7.5, ..Controls::default() };
         let circuit = Circuit::default();
         let (mut filter, mut v) = (Filter::new(circuit, poles), [0.0; 4]);
-        let reference = Reference { circuit, poles, controls };
+        let reference = Reference { circuit, poles, controls, steps: 64.0 };
         let saw = Saw { period: 367.3, level: 0.5 };
         let mut x = Excitation::default();
         for n in 0..N {
@@ -163,11 +162,14 @@ fn a_slow_low_pass_makes_a_loop_cheap_and_keeps_it_exact() {
                 assert!((ours - exact).abs() < 1e-6, "low-pass {low}, tick {n}: {ours} vs {exact}");
             }
         }
-        // two for the high-passes' 1.3 radians, and a few more around the edges
-        assert!(filter.effort().steps < 2 * N as u64 + 50, "{:?}", filter.effort());
+        // Enough for the high-passes' 1.3 radians, in steps half as long since they are heard almost as
+        // they are, and a few more around the edges. The runaway alone would take over four times that.
+        let enough = N as f64 * (2.0 * 1.3 / Filter::MAX_ANGLE).ceil() + 100.0;
+        assert!((filter.effort().steps as f64) < enough, "{:?}", filter.effort());
     }
 }
 
+/// The same circuit in units a thousand times smaller gives the same signal, to the last digits.
 #[test]
 fn the_unit_of_voltage_does_not_matter() {
     const SCALE: f64 = 1e-3;

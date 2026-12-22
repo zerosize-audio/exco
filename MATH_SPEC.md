@@ -61,7 +61,7 @@ $b_i a_{ij} + b_j a_{ji} = b_i b_j$, which gives three properties:
   (*energy_balance*).
 - **One solution per cell** at any cutoff, however high (*cell_unique*). For four low-pass poles, the
   closed loop has one solution at most if $k\,(a\zeta)^4 < 1$, where $\zeta$ is the largest angle
-  $\ell\omega_p$ and $a = 2/\pi$ (*loop_unique*). At the largest step of section 5, that is $k < 14.8$.
+  $\ell\omega_p$ and $a = 2/\pi$ (*loop_unique*). At the largest step of section 5, that is $k < 1558$.
 - **Bounded for ever.** Each capacitor stays below a bound set by its input range and largest angle, for
   every setting of the switches and under any modulation (*ladder_bounded*).
 
@@ -80,21 +80,46 @@ ladders per pass.
 
 - **Start:** the quartic through the last step's start and nodes, continued.
 - **Reuse:** the coefficients are kept while no slope has moved by more than 0.01.
-- **Stop:** when the last update times the observed rate of convergence is below $1.4\cdot10^{-8}$ of the
-  circuit's smallest level.
+- **Later passes** work on the remainder alone. A pass solves its linear equations exactly, so what is left
+  over is what each saturator did beyond its slope:
+  $\tanh(\theta + \Delta) - \tanh\theta$ less the slope times $\Delta$. That costs half as much as evaluating the
+  equations again, and no digits are lost to large numbers that cancel. It is used once no angle moves by
+  more than 0.003, where the series for the difference is good to $0.2\,\Delta^4$.
+- **Stop:** when the last update times the rate of convergence is below $10^{-10}$ of the circuit's smallest
+  level. The rate is the ratio of the last two updates. After the first pass there is no such ratio, and
+  1/40 is assumed, which is more than was ever measured.
 - **No low-pass in the loop:** the input then goes straight round it. That leaves
   $y = r - kF\tanh(y/F)$ at each node, which Newton's method climbs from below without overshooting
   (*loop_newton_climbs*).
 
-The signals of `examples/accuracy.rs` take 1.0 to 4.5 passes per tick.
+The signals of `examples/accuracy.rs` take 1.5 to 2.2 passes per step.
 
-$\tanh$ is a ten-level continued fraction up to 2.5 and an exponential above that, within $10^{-12}$. After
-the first pass a short series from the last value replaces it if the angle moved by less than 0.01.
+$\tanh$ is a quotient of two cubics in $\theta^2$ up to 2.5, within $5\cdot10^{-11}$, and an exponential above
+that. The offsets $\varepsilon_p$ go through the same function, so that silence stays silent.
+
+**Four voices at once.** Nothing in this section depends on which voice an equation belongs to. `Quartet`
+solves the equations of four voices with one voice in each lane of a vector, and `Voice` those of one with
+one node in each lane. Both are the same code. The voices of a quartet iterate until the last of them has
+converged, but each has its own edges, its own steps and its own test for stopping.
 
 ## 5. Step size
 
-No pole turns by more than 0.8 radians in a step, so at 96 000 ticks a second steps are cut from 12.2 kHz
-up. The error falls with the eighth power, about 48 dB per halving.
+No pole turns by more than 0.25 radians in a step, so at 96 000 ticks a second steps are cut from 3.8 kHz
+up. The error falls with the eighth power, about 48 dB per halving. `set_max_angle` trades it for speed:
+all the limits below move with it.
+
+The poles are not all that moves. A saturator that hears the input directly follows the input's slope, not
+the pole's, and its $\tanh$ has poles of its own in the complex plane, at $\pm i\pi/2$. A step that crosses too
+much of it at once cannot follow the bend. So two more limits apply:
+
+- **The input** moves the angle of no saturator that it reaches directly by more than 0.4 in a step. Those
+  are the input stage and the first cell, the amplifier if the loop has no low-pass or a compensation, and
+  the output stage if the mix has a share of a point before the first low-pass.
+- **What is heard as it comes.** Behind two low-passes, what a saturator does at high frequencies is all but
+  gone. If the mix has a share of a point with fewer than two before it, steps are half as long. In
+  addition the angles of the saturators heard there are watched, and a step in which one moves by more
+  than 0.5 is done again in two halves. The next step takes the last one's speed into account from the
+  start.
 
 A loop with a single low-pass among $n$ connected poles needs more care. It can have a real, growing
 solution $e^{\sigma t}$, which runs until the amplifier saturates and can be faster than any pole. With all
@@ -109,7 +134,7 @@ so $\sigma \le (k - 1)\,\omega_1$, and it comes close to that when the high-pass
 In such a loop the runaway counts as a pole with the frequency
 $\min\big((k - n + 1)\,\omega_{\max},\ (k - 1)\,\omega_1\big)$, where $\omega_{\max}$ is the fastest pole. Both
 cover equal poles. The second is a bound for spread ones too, and saves steps when the low-pass is slow. When
-it is not, the first is a compromise between accuracy and cost: the fastest runaways turn further than 0.8 in
+it is not, the first is a compromise between accuracy and cost: the fastest runaways turn further than 0.25 in
 a step.
 
 A step that has not converged in 12 passes is done again in two halves, down to 1/64 of the piece. If
@@ -122,22 +147,26 @@ The output is known at each step's four nodes. Its Legendre moments over the tic
 
 $$\mu_d = \int_0^1 P_d(2t - 1)\,y(t)\,dt, \qquad d = 0 \dots 15,$$
 
-come from there in one of two ways:
+are those of the cubic through these four values. How many are needed depends on the tick:
 
-- **A step that fills the tick:** the moments of the cubic through the nodes, in closed form. There are four.
-- **A shorter step:** Gauss quadrature of $P_d\,y$ at the nodes, for all sixteen. These are added up over the
-  steps.
+- **One step fills it:** four, in closed form. The cubic has no others.
+- **Several equal steps:** eight, from a table. Without edges the output is smooth across the whole tick, and
+  the higher moments are too small to matter.
+- **Steps between edges:** all sixteen. $P_{15}$ turns too often in a long step to be integrated at its four
+  nodes, so the cubic is evaluated at the nodes of the 8-point Gauss rule, which is exact for
+  $P_{12}$ and nearly so for the last three.
 
 A sample is the convolution of $y$ with a 32-tick Kaiser-windowed sinc
 ($\beta = 21$), which in these coordinates is a dot product
 ([CB-SPMP's specification](https://github.com/zerosize-audio/cb-spmp/blob/main/MATH_SPEC.md), section 1).
-A tick that took one step has four moments and skips the other twelve.
+Moments that a tick does not have are skipped there too.
 
 A memoryless stage behind the filter is applied at the nodes before the projection. Its harmonics are
 integrated with the filter's own.
 
-`Halfband` then halves the rate with 111 coefficients, flat to 5/12 of the host's rate and 138 dB down
-from 7/12 on.
+`Halfband` then halves the rate with 159 coefficients, flat to 5/12 of the host's rate and 190 dB down
+from 7/12 on. The two filters set the floor: whatever the solver does, nothing here is cleaner than about
+−190 dB.
 
 ## 7. Pitch hold
 

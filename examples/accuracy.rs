@@ -4,9 +4,10 @@
 //! RUSTFLAGS="-C target-cpu=native" cargo run --release --example accuracy
 //! ```
 //!
-//! The reference integrates the circuit's differential equations with classical Runge–Kutta at 64
+//! The reference integrates the circuit's differential equations with classical Runge–Kutta at 256
 //! steps per tick, restarted at every edge of the input: a method that shares nothing with the
-//! filter's. Both signals pass the same projection kernel.
+//! filter's. Both signals pass the same projection kernel. That takes a few minutes; give another
+//! number of steps as an argument to see what the reference itself is good for.
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 #![allow(clippy::many_single_char_names)]
 
@@ -14,9 +15,12 @@
 #[path = "../tests/reference/mod.rs"]
 mod reference;
 
+use std::hint::black_box;
 use std::time::Instant;
 
-use exco::{Circuit, Controls, Edge, Excitation, Filter, MOMENTS, Mix, Pole, Projector, per_tick};
+use exco::{
+    Circuit, Controls, Edge, Excitation, Filter, MOMENTS, Mix, Pole, Projector, Quartet, Voice, per_tick,
+};
 use reference::Reference;
 
 const RATE: f64 = 96_000.0;
@@ -105,33 +109,61 @@ fn fft(x: Vec<(f64, f64)>) -> (Vec<f64>, Vec<f64>) {
     y.into_iter().unzip()
 }
 
+/// Nanoseconds per tick for a voice alone and for one of four that are computed together.
+fn cost(input: &[Excitation], circuit: Circuit, poles: [Pole; 4], controls: &Controls) -> (f64, f64) {
+    // so few that they stay in the cache
+    let input = &input[..TICKS.min(2_048)];
+    let best = |run: &mut dyn FnMut()| {
+        let times = (0..30).map(|_| {
+            let start = Instant::now();
+            run();
+            start.elapsed().as_secs_f64() * 1e9 / input.len() as f64
+        });
+        times.fold(f64::INFINITY, f64::min)
+    };
+    let mut voice = Voice::new(circuit, poles);
+    let alone = best(&mut || {
+        for x in input {
+            black_box(voice.process(std::array::from_ref(x), controls, &()));
+        }
+    });
+    let mut quartet = Quartet::new([circuit; 4], [poles; 4]);
+    let together = best(&mut || {
+        for x in input {
+            black_box(quartet.process([std::array::from_ref(x); 4], &[*controls; 4], &[(); 4]));
+        }
+    });
+    (alone, together / 4.0)
+}
+
 fn main() {
+    let fineness = std::env::args().nth(1).map_or(256.0, |s| s.parse().expect("a number of steps"));
     let circuit = Circuit { offset: [0.03, -0.02, 0.025, -0.03], ..Circuit::default() };
-    println!("| signal | error (dB) | aliasing (dB) | one tick (ns) | Newton passes |");
-    println!("|---|---|---|---|---|");
+    println!(
+        "| signal | error (dB) | aliasing (dB) | a voice's tick, alone / in a quartet (ns) | steps | passes |"
+    );
+    println!("|---|---|---|---|---|---|");
     for case in &CASES {
         let input = saws(case);
         let gain = if case.poles == BP { 1.0 } else { 1.0 + 0.36 * case.resonance };
         let pole = [per_tick(case.cutoff_hz, RATE); 4];
         let controls = Controls { pole, resonance: case.resonance, gain, mix: case.mix };
 
-        let mut best = f64::INFINITY;
-        let mut moments = vec![];
-        let mut passes = 0.0;
-        for _ in 0..5 {
-            let mut filter = Filter::new(circuit, case.poles);
-            moments = vec![([0.0; MOMENTS], false); TICKS];
-            let start = Instant::now();
-            for (x, (m, wide)) in input.iter().zip(&mut moments) {
-                *wide = filter.tick(x, &controls, &controls, &(), m);
-            }
-            best = best.min(start.elapsed().as_secs_f64() * 1e9 / TICKS as f64);
-            passes = filter.effort().passes as f64 / TICKS as f64;
-        }
+        let mut filter = Filter::new(circuit, case.poles);
         let mut projector = Projector::new();
-        let ours: Vec<f64> = moments.iter().map(|(m, wide)| projector.push(m, *wide)).collect();
+        let ours: Vec<f64> = input
+            .iter()
+            .map(|x| {
+                let mut m = [0.0; MOMENTS];
+                let wide = filter.tick(x, &controls, &controls, &(), &mut m);
+                projector.push(&m, wide)
+            })
+            .collect();
+        let steps = filter.effort().steps as f64;
+        let passes = filter.effort().passes as f64 / steps;
+        let (alone, together) = cost(&input, circuit, case.poles, &controls);
 
-        let reference = Reference { circuit, poles: case.poles, controls };
+        let reference = Reference { circuit, poles: case.poles, controls, steps: fineness };
         let (mut projector, mut v) = (Projector::new(), [0.0; 4]);
         let exact: Vec<f64> = input
             .iter()
@@ -148,6 +180,10 @@ fn main() {
         let db = |part: f64| 10.0 * (part / signal[1..].iter().sum::<f64>()).log10();
         let error = db(gap.iter().sum());
         let alias = db((1..signal.len()).filter(|k| k % case.periods != 0).map(|k| signal[k]).sum());
-        println!("| {} | {error:.0} | {alias:.0} | {best:.0} | {passes:.2} |", case.name);
+        let steps = steps / TICKS as f64;
+        println!(
+            "| {} | {error:.0} | {alias:.0} | {alone:.0} / {together:.0} | {steps:.1} | {passes:.1} |",
+            case.name
+        );
     }
 }

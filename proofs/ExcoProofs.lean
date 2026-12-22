@@ -606,7 +606,7 @@ theorem two_terms_le {σ : ℝ} (hσ : 0 ≤ σ) (n : ℕ) :
 
 /-- **How fast a loop with a single low-pass can run away.** With `n` high-pass poles beside it, a
 real growth rate `σ > 0`, in units of the cutoff that all poles share, solves
-`(σ + 1)^(n+1) = k σⁿ`. It is at most `k − (n + 1)`, which is why `Wiring::fastest` may use
+`(σ + 1)^(n+1) = k σⁿ`. It is at most `k − (n + 1)`, which is why `Solver::paces` may use
 `k − n` times the cutoff for equal poles. -/
 theorem runaway_rate_le {k σ : ℝ} {n : ℕ} (hσ : 0 < σ) (h : (σ + 1) ^ (n + 1) = k * σ ^ n) :
     σ ≤ k - (n + 1) := by

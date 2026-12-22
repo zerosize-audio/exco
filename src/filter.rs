@@ -1,13 +1,13 @@
-//! The solver: up to four saturating cells in a saturating loop, as one continuous-time system.
+//! The solver: four saturating cells in a saturating loop, as one continuous-time system.
 
-use crate::circuit::{Circuit, Controls, Pole, feedback_sign};
-use crate::excitation::Excitation;
-use crate::ladder::{Frozen, Ladder, Slopes};
-#[cfg(any(test, not(target_arch = "aarch64")))]
-use crate::simd::portable::Portable;
-use crate::simd::{Nodes, Simd, tanh, tanh_shifted};
-use crate::stage::Stage;
-use crate::tableau::{A, B, C, CONTINUE, END, TO_MOMENTS};
+use crate::circuit::{Circuit, Controls, Mix, Pole, feedback_sign};
+use crate::excitation::{Edge, Excitation};
+use crate::field::{Each, Field, Mask, bits};
+use crate::ladder::{Complex, Frozen, Kind, Miss, Slopes};
+use crate::simd::{Job, Lanes, Nodes, Simd, run};
+use crate::stage::{Stage, Stages};
+use crate::tableau::{A, B, C, CONTINUE, END, FINE_B, FINE_C, REFINE, TO_MOMENTS};
+use crate::tanh::of_offset;
 use crate::verify_targets::{halve, step_count};
 
 /// Legendre moments per tick.
@@ -22,6 +22,7 @@ pub const MAX_STEPS: u32 = 64;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Effort {
     pub steps: u64,
+    /// Passes of the solver. Voices that are solved together all take as many as the slowest.
     pub passes: u64,
     /// Steps that did not converge and were halved.
     pub halved: u64,
@@ -30,34 +31,18 @@ pub struct Effort {
     pub guarded: u64,
 }
 
-/// Running averages from which a cell's large-signal gain is read.
-#[derive(Debug, Clone, Copy)]
-struct Hold {
-    /// `⟨e²⟩` and `⟨e φ(e)⟩` of each cell's input voltage `e`.
-    square: [f64; 4],
-    work: [f64; 4],
-    /// Bias factor at the start and end of the current tick.
-    from: [f64; 4],
-    to: [f64; 4],
-}
-
-/// How the poles are wired, worked out once.
+/// How one voice's poles are wired, worked out once.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Wiring {
     poles: [Pole; 4],
-    /// Which poles pass on the rest of their input. A disconnected pole is one of them: with no
-    /// current its capacitor stays at 0, and the rest of its input is all of it.
-    high: [bool; 4],
-    /// 0 for a disconnected pole, otherwise 1.
-    connected: [f64; 4],
-    /// Sign of the loop.
-    sign: f64,
     /// Whether the input reaches the end of the loop without passing a low-pass.
     direct: bool,
     /// Points of the ladder, counted from its input, that the input reaches directly.
     exposed: usize,
+    /// Points that it reaches through one low-pass at most, a bit for each.
+    shallow: u32,
     /// The low-pass and the number of high-passes, if there is exactly one low-pass among them.
-    /// See [`Self::fastest`].
+    /// See [`Solver::paces`].
     lone_low: Option<(usize, f64)>,
 }
 
@@ -67,11 +52,12 @@ impl Wiring {
         let (low, high) = (count(Pole::Low), count(Pole::High));
         Self {
             poles,
-            high: poles.map(|p| p != Pole::Low),
-            connected: poles.map(|p| f64::from(u8::from(p != Pole::Through))),
-            sign: feedback_sign(poles),
             direct: low == 0,
             exposed: 1 + poles.iter().take_while(|p| **p != Pole::Low).count(),
+            shallow: (0..5).fold(0, |points, i| {
+                let low = poles[..i].iter().filter(|p| **p == Pole::Low).count();
+                points | u32::from(low < 2) << i
+            }),
             lone_low: poles
                 .iter()
                 .position(|p| *p == Pole::Low)
@@ -79,28 +65,1179 @@ impl Wiring {
                 .map(|p| (p, high as f64)),
         }
     }
+}
 
-    /// The fastest that anything in the filter moves, for poles at these frequencies.
-    ///
-    /// That is usually the fastest pole. The natural frequencies of a loop of equal poles solve
-    /// `(s + 1)ⁿ = k sʰ` for `n` connected poles, `h` of them high-pass, in units of the cutoff.
-    /// With a single low-pass one of them is a runaway no faster than `s = k − n`, which only the
-    /// resonance amplifier's ceiling stops (`runaway_rate_le` in the proofs). The other mixtures
-    /// stay near the cutoff.
-    ///
-    /// With poles spread apart the runaway can reach `k − 1` times the low-pass. If that is slow,
-    /// so is the runaway. If not, following it as closely as a pole would cost more than it gains,
-    /// and `k − n + 1` times the fastest pole is a compromise (`MATH_SPEC.md`, section 5).
-    #[inline(always)]
-    fn fastest(&self, pole: [f64; 4], resonance: f64) -> f64 {
-        let fastest = pole.into_iter().fold(0.0, f64::max);
-        match self.lone_low {
-            Some((low, high)) => {
-                fastest.max(((resonance - high) * fastest).min((resonance - 1.0) * pole[low]))
-            }
-            None => fastest,
+/// The circuits and wirings of `L` voices, a number for each voice at a time.
+#[derive(Debug, Clone)]
+struct Parts<const L: usize> {
+    headroom: [f64; L],
+    per_headroom: [f64; L],
+    offset: [[f64; L]; 4],
+    tanh_offset: [[f64; L]; 4],
+    input_ceiling: [f64; L],
+    per_input: [f64; L],
+    feedback_ceiling: [f64; L],
+    per_feedback: [f64; L],
+    output_ceiling: [f64; L],
+    per_output: [f64; L],
+    compensation: [f64; L],
+    pitch_hold: [f64; L],
+    /// Square of the error at which the iteration ends.
+    tolerance: [f64; L],
+    kinds: [Kind; 4],
+    /// 0 for a disconnected pole, otherwise 1.
+    connected: [[f64; L]; 4],
+    /// 1 for a low-pass that is the only one beside high-passes, otherwise 0; and the number of those
+    /// high-passes, or, if there is no such low-pass, more than any resonance.
+    lone_low: [[f64; L]; 4],
+    lone_high: [f64; L],
+    /// Sign of the loop.
+    sign: [f64; L],
+    /// How much of the loop's input its amplifier gets at once, per volt of its ceiling.
+    per_loop: [f64; L],
+    /// 1 for the points of the ladder that the loop's input reaches directly, otherwise 0.
+    reaches: [[f64; L]; 5],
+    /// Voices with a direct loop, a bit for each.
+    direct: u32,
+    /// Whether any voice has a direct loop, compensation, pitch hold.
+    any_direct: bool,
+    compensated: bool,
+    held: bool,
+    /// The most points that the input reaches directly in any voice, and those that it reaches through
+    /// one low-pass at most, a bit for each.
+    exposed: usize,
+    shallow: u32,
+    /// The latter for each voice: 1 or 0.
+    shallow_points: [[f64; L]; 5],
+}
+
+impl<const L: usize> Parts<L> {
+    /// The iteration ends when the estimated remaining error is below this part of the circuit's
+    /// smallest level.
+    const TOLERANCE: f64 = 1e-10;
+
+    fn new(circuits: &[Circuit; L], wirings: &[Wiring; L]) -> Self {
+        let finite = circuits.map(Circuit::with_finite_levels);
+        let kind = |p: usize| Kind::new(wirings.map(|w| w.poles[p]));
+        Self {
+            headroom: finite.map(|c| c.headroom),
+            per_headroom: finite.map(|c| 1.0 / c.headroom),
+            offset: [0, 1, 2, 3].map(|p| finite.map(|c| c.offset[p])),
+            tanh_offset: [0, 1, 2, 3].map(|p| finite.map(|c| of_offset(c.offset[p]))),
+            input_ceiling: finite.map(|c| c.input_ceiling),
+            per_input: finite.map(|c| 1.0 / c.input_ceiling),
+            feedback_ceiling: finite.map(|c| c.feedback_ceiling),
+            per_feedback: finite.map(|c| 1.0 / c.feedback_ceiling),
+            output_ceiling: finite.map(|c| c.output_ceiling),
+            per_output: finite.map(|c| 1.0 / c.output_ceiling),
+            compensation: finite.map(|c| c.compensation),
+            pitch_hold: finite.map(|c| c.pitch_hold),
+            tolerance: circuits.map(|c| (Self::TOLERANCE * c.smallest_level()).powi(2)),
+            kinds: [kind(0), kind(1), kind(2), kind(3)],
+            connected: [0, 1, 2, 3]
+                .map(|p| wirings.map(|w| f64::from(u8::from(w.poles[p] != Pole::Through)))),
+            lone_low: [0, 1, 2, 3]
+                .map(|p| wirings.map(|w| f64::from(u8::from(w.lone_low.is_some_and(|(low, _)| low == p))))),
+            lone_high: wirings.map(|w| w.lone_low.map_or(1e300, |(_, high)| high)),
+            sign: wirings.map(|w| feedback_sign(w.poles)),
+            per_loop: std::array::from_fn(|l| {
+                let direct = f64::from(u8::from(wirings[l].direct));
+                (direct - finite[l].compensation).abs() / finite[l].feedback_ceiling
+            }),
+            reaches: [0, 1, 2, 3, 4].map(|i| wirings.map(|w| f64::from(u8::from(i < w.exposed)))),
+            direct: bits(wirings.map(|w| w.direct)),
+            any_direct: wirings.iter().any(|w| w.direct),
+            compensated: circuits.iter().any(|c| c.compensation != 0.0),
+            held: circuits.iter().any(|c| c.pitch_hold > 0.0),
+            exposed: wirings.iter().map(|w| w.exposed).max().unwrap_or(0),
+            shallow: wirings.iter().fold(0, |points, w| points | w.shallow),
+            shallow_points: [0, 1, 2, 3, 4].map(|i| wirings.map(|w| f64::from(w.shallow >> i & 1))),
         }
     }
+}
+
+/// Running averages from which a cell's large-signal gain is read, for each pole and voice.
+#[derive(Debug, Clone, Copy)]
+struct Hold<const L: usize> {
+    /// `⟨e²⟩` and `⟨e φ(e)⟩` of each cell's input voltage `e`.
+    square: [[f64; L]; 4],
+    work: [[f64; L]; 4],
+    /// Bias factor at the start and end of the current tick.
+    from: [[f64; L]; 4],
+    to: [[f64; L]; 4],
+}
+
+impl<const L: usize> Default for Hold<L> {
+    fn default() -> Self {
+        Self { square: [[0.0; L]; 4], work: [[0.0; L]; 4], from: [[1.0; L]; 4], to: [[1.0; L]; 4] }
+    }
+}
+
+impl<const L: usize> Hold<L> {
+    /// Takes in one step's means of `e²` and `e φ(e)`, averaged over about two turns of the pole.
+    #[cfg_attr(optimised, inline(always))]
+    fn observe<E: Each<L>>(&mut self, p: usize, mask: E::Mask, turn: E, square: E, work: E) {
+        let blend = turn / (turn + E::splat(2.0 * std::f64::consts::TAU));
+        let (old_square, old_work) = (E::load(&self.square[p]), E::load(&self.work[p]));
+        let (square, work) =
+            (old_square + blend * (square - old_square), old_work + blend * (work - old_work));
+        // nothing is left of a signal this small, and smaller numbers would be slow
+        let (zero, gone) = (E::splat(0.0), square.below(E::splat(1e-60)));
+        self.square[p] = E::pick(mask, E::pick(gone, zero, square), old_square).store();
+        self.work[p] = E::pick(mask, E::pick(gone, zero, work), old_work).store();
+    }
+
+    /// Sets one voice's bias for the next tick. `⟨e φ⟩ / ⟨e²⟩` is a cell's large-signal gain, for a
+    /// sine exactly its describing function; dividing the bias by it cancels the sag.
+    #[cfg_attr(optimised, inline(always))]
+    fn advance(&mut self, voice: usize, amount: f64, headroom: f64) {
+        // far below any signal; without one the gain is 1
+        let quiet = 2.5e-10 * headroom * headroom;
+        for p in 0..4 {
+            self.from[p][voice] = self.to[p][voice];
+            let gain = (self.work[p][voice] + quiet) / (self.square[p][voice] + quiet);
+            self.to[p][voice] = 1.0 + (1.0 / gain.clamp(0.25, 1.0) - 1.0) * amount;
+        }
+    }
+}
+
+/// The last step of each voice: its start, its values at the four instants, and its length, which is
+/// NaN if the next step does not continue it.
+#[derive(Debug, Clone, Copy)]
+struct Trail<const L: usize> {
+    start: [[f64; L]; 4],
+    nodes: [[[f64; L]; 4]; 4],
+    length: [f64; L],
+}
+
+/// The controls of all voices at one instant.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Settings<const L: usize> {
+    pole: [[f64; L]; 4],
+    resonance: [f64; L],
+    gain: [f64; L],
+    mix: [[f64; L]; 5],
+    /// Points of the ladder of which some voice's output has a share, a bit for each.
+    heard: u32,
+}
+
+impl<const L: usize> Default for Settings<L> {
+    #[cfg_attr(optimised, inline(always))]
+    fn default() -> Self {
+        Self { pole: [[0.0; L]; 4], resonance: [0.0; L], gain: [0.0; L], mix: [[0.0; L]; 5], heard: 0 }
+    }
+}
+
+impl<const L: usize> Settings<L> {
+    /// [`Self::heard`] if the output is that of the last pole.
+    const ONLY_THE_LAST: u32 = 1 << 4;
+
+    #[cfg_attr(optimised, inline(always))]
+    pub fn new<F: Field<L>>(controls: &[Controls; L]) -> Self {
+        // Whole vectors on their way from one voice at a time to one quantity at a time: numbers that
+        // are written one by one and then read together keep the CPU waiting.
+        let mut rows = [[[0.0; 4]; L]; 3];
+        for (l, c) in controls.iter().enumerate() {
+            let Mix([mix @ .., last]) = c.mix;
+            rows[0][l] = c.pole;
+            rows[1][l] = mix;
+            rows[2][l] = [c.resonance, c.gain, last, 0.0];
+        }
+        let [pole, [a, b, c, d], [resonance, gain, e, _]] =
+            rows.each_ref().map(|rows| F::four_each(rows).map(F::Each::store));
+        let mut settings = Self { pole, resonance, gain, mix: [a, b, c, d, e], heard: 0 };
+        settings.listen::<F>();
+        settings
+    }
+
+    /// Notes which points of the ladder are heard.
+    #[cfg_attr(optimised, inline(always))]
+    pub fn listen<F: Field<L>>(&mut self) {
+        self.heard = 0;
+        for i in 0..5 {
+            let silent = F::Each::load(&self.mix[i]).abs().below(F::Each::splat(f64::MIN_POSITIVE));
+            self.heard |= u32::from(F::Each::bits(silent) != all::<L>()) << i;
+        }
+    }
+
+    /// Changes one voice's controls. Call [`Self::listen`] afterwards.
+    #[cfg_attr(optimised, inline(always))]
+    pub fn set(&mut self, voice: usize, c: &Controls) {
+        for p in 0..4 {
+            self.pole[p][voice] = c.pole[p];
+        }
+        self.resonance[voice] = c.resonance;
+        self.gain[voice] = c.gain;
+        for i in 0..5 {
+            self.mix[i][voice] = c.mix.0[i];
+        }
+    }
+}
+
+/// The controls over a tick: they move in straight lines across a block, of which the tick is a part.
+#[derive(Clone, Copy)]
+pub(crate) struct Moves<'a, const L: usize> {
+    pub from: &'a Settings<L>,
+    pub to: &'a Settings<L>,
+    /// When the tick begins and how long it is, in blocks.
+    pub begin: f64,
+    pub length: f64,
+}
+
+/// One tick's output: the Legendre moments of `L` voices.
+pub(crate) struct Spectrum<const L: usize> {
+    /// The moments of each voice, four together. Only the first `fours` of the fours mean anything.
+    pub moments: [[[f64; 4]; MOMENTS / 4]; L],
+    /// How many are in use: 1 for a tick that took one step, 2 for one that took several, and 4 for
+    /// one with edges in it.
+    pub fours: usize,
+}
+
+/// Most equal steps of a tick for which [`QUADRATURE`] has a table.
+const TABLED: u32 = 8;
+
+/// Moments of the cubic through one step's node values, `∫ P_d(2t − 1) ℓ_j(t) dt` for `d < 8`, for all
+/// steps of a tick that is cut into `n` equal ones: first the only step, then those of two, and so on.
+const QUADRATURE: [[[Nodes; 4]; 2]; (TABLED * (TABLED + 1) / 2) as usize] = {
+    let mut table = [[[[0.0; 4]; 4]; 2]; (TABLED * (TABLED + 1) / 2) as usize];
+    let mut row = 0;
+    let mut n = 1;
+    while n <= TABLED {
+        let mut i = 0;
+        while i < n {
+            let mut j = 0;
+            while j < 4 {
+                // over the nodes of the fine rule, whose weights take in the cubic `ℓ_j`
+                let mut k = 0;
+                while k < 8 {
+                    let x = 2.0 * (i as f64 + FINE_C[k / 4][k % 4]) / n as f64 - 1.0;
+                    let weight = FINE_B[k / 4][k % 4] * REFINE[k / 4][j][k % 4] / n as f64;
+                    let (mut below, mut here) = (0.0, 1.0);
+                    let mut d = 0;
+                    while d < 8 {
+                        table[row][d / 4][j][d % 4] += weight * here;
+                        let next = ((2 * d + 1) as f64 * x * here - d as f64 * below) / (d + 1) as f64;
+                        (below, here) = (here, next);
+                        d += 1;
+                    }
+                    k += 1;
+                }
+                j += 1;
+            }
+            row += 1;
+            i += 1;
+        }
+        n += 1;
+    }
+    table
+};
+
+impl<const L: usize> Spectrum<L> {
+    #[cfg_attr(optimised, inline(always))]
+    pub fn new() -> Self {
+        Self { moments: [[[0.0; 4]; MOMENTS / 4]; L], fours: 1 }
+    }
+
+    /// Empties it for the next tick.
+    #[cfg_attr(optimised, inline(always))]
+    pub fn clear(&mut self) {
+        for voice in &mut self.moments {
+            voice[0] = [0.0; 4];
+        }
+        self.fours = 1;
+    }
+
+    /// Makes room for more moments.
+    #[cfg_attr(optimised, inline(always))]
+    fn widen(&mut self, fours: usize) {
+        for more in self.fours..fours {
+            for voice in &mut self.moments {
+                voice[more] = [0.0; 4];
+            }
+        }
+        self.fours = self.fours.max(fours);
+    }
+
+    /// Adds the moments of one step's output: those of the cubic through its values at the nodes.
+    ///
+    /// There are four if the step fills the tick. If the tick is cut into equal steps, as it is unless
+    /// there are edges, the output is smooth across all of them, and eight moments say everything about
+    /// it. Any other step gives all sixteen.
+    #[cfg_attr(optimised, inline(always))]
+    fn add<S: Simd>(&mut self, voice: usize, at: f64, length: f64, part: Option<usize>, y: S) {
+        /// `P_{d+1} = grow · x P_d − keep · P_{d−1}`, with `[grow, keep]` for each `d`.
+        const RECURRENCE: [[[f64; 2]; 4]; MOMENTS / 4] = {
+            let mut r = [[[0.0; 2]; 4]; MOMENTS / 4];
+            let mut d = 0;
+            while d < MOMENTS {
+                r[d / 4][d % 4] = [(2 * d + 1) as f64 / (d + 1) as f64, d as f64 / (d + 1) as f64];
+                d += 1;
+            }
+            r
+        };
+        match part {
+            Some(0) => {
+                let sums = &mut self.moments[voice][0];
+                *sums = (S::new(*sums) + y.lanes_columns(&TO_MOMENTS)).to_array();
+                return;
+            }
+            Some(part) => {
+                self.widen(2);
+                for (sums, table) in self.moments[voice].iter_mut().zip(&QUADRATURE[part]) {
+                    *sums = (S::new(*sums) + y.lanes_columns(table)).to_array();
+                }
+                return;
+            }
+            None => self.widen(MOMENTS / 4),
+        }
+        // The polynomials turn too often in a long step to be integrated at its four nodes. The curve
+        // through those is refined to eight.
+        let (scale, shift) = (S::splat(2.0 * length), S::splat(2.0 * at - 1.0));
+        let x =
+            [Simd::mul_add(S::new(FINE_C[0]), scale, shift), Simd::mul_add(S::new(FINE_C[1]), scale, shift)];
+        let y = [
+            y.lanes_columns(&REFINE[0]) * S::new(FINE_B[0]) * S::splat(length),
+            y.lanes_columns(&REFINE[1]) * S::new(FINE_B[1]) * S::splat(length),
+        ];
+        let (mut below, mut here) = ([S::splat(0.0); 2], [S::splat(1.0); 2]);
+        for (sums, four) in self.moments[voice].iter_mut().zip(&RECURRENCE) {
+            for (sum, [grow, keep]) in sums.iter_mut().zip(four) {
+                *sum += Simd::mul_add(here[0], y[0], here[1] * y[1]).total();
+                let (grow, keep) = (S::splat(*grow), S::splat(-*keep));
+                let next = [
+                    Simd::mul_add(x[0] * grow, here[0], keep * below[0]),
+                    Simd::mul_add(x[1] * grow, here[1], keep * below[1]),
+                ];
+                (below, here) = (here, next);
+            }
+        }
+    }
+}
+
+/// One voice's way through a tick: from edge to edge, in steps short enough for its poles.
+struct Walk<'a> {
+    edges: std::slice::Iter<'a, Edge>,
+    /// The input from here to the next edge, as a cubic.
+    wave: [f64; 4],
+    next: Option<&'a Edge>,
+    begin: f64,
+    end: f64,
+    /// Step `i` of the `n` that this piece is cut into.
+    i: u32,
+    n: u32,
+    /// How many of the largest steps the poles need for a whole tick.
+    pace: f64,
+    /// The same for each unit of the input's slope ([`Solver::hurry`]).
+    pace_per_slope: f64,
+}
+
+/// One step for each voice that has one to do.
+struct Legs<const L: usize> {
+    /// The voices that have, a bit for each, and those whose step cannot be made any shorter.
+    going: u32,
+    last_resort: u32,
+    /// Start and length. A voice with nothing to do takes a step of no length, which moves nothing.
+    at: [f64; L],
+    length: [f64; L],
+    /// The row of [`QUADRATURE`] for the step, if it is one of a few equal ones that fill the tick.
+    part: [Option<usize>; L],
+    wave: [[f64; 4]; L],
+}
+
+impl<'a> Walk<'a> {
+    #[cfg_attr(optimised, inline(always))]
+    fn new(x: &'a Excitation, pace: f64, pace_per_slope: f64) -> Self {
+        let mut edges = x.edges().iter();
+        let next = edges.next();
+        let mut walk =
+            Self { edges, wave: x.smooth(), next, begin: 0.0, end: 0.0, i: 0, n: 0, pace, pace_per_slope };
+        walk.cut();
+        walk
+    }
+
+    /// Cuts the piece up to the next edge into steps.
+    #[cfg_attr(optimised, inline(always))]
+    fn cut(&mut self) {
+        self.end = self.next.map_or(1.0, |e| e.t);
+        let span = self.end - self.begin;
+        self.i = 0;
+        let [_, b, c, d] = self.wave;
+        let slope = b.abs() + 2.0 * c.abs() + 3.0 * d.abs();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let whole = (self.pace.max(self.pace_per_slope * slope) * span) as u32;
+        // a piece of no length has no steps
+        self.n = if span > 1e-12 { step_count(whole) } else { 0 };
+    }
+
+    /// Notes the next step, if there is one before the tick's end, as that of `voice`. At an edge on
+    /// the way the voice's last step, whose length is `trail`, cannot be continued.
+    #[cfg_attr(optimised, inline(always))]
+    fn leg<const L: usize>(&mut self, voice: usize, legs: &mut Legs<L>, trail: &mut f64) {
+        while self.i >= self.n {
+            let Some(edge) = self.next else { return };
+            self.wave[0] += edge.jump - edge.bend * edge.t;
+            self.wave[1] += edge.bend;
+            *trail = f64::NAN;
+            self.begin = self.end;
+            self.next = self.edges.next();
+            self.cut();
+        }
+        let length = (self.end - self.begin) / f64::from(self.n);
+        legs.going |= 1 << voice;
+        legs.last_resort |= u32::from(halve(self.i, self.n).1 == self.n) << voice;
+        legs.at[voice] = f64::from(self.i) * length + self.begin;
+        legs.length[voice] = length;
+        #[allow(clippy::float_cmp)] // exactly these if the tick has no edges
+        if self.begin == 0.0 && self.end == 1.0 && self.n <= TABLED {
+            legs.part[voice] = Some((self.n * (self.n - 1) / 2 + self.i) as usize);
+        }
+        legs.wave[voice] = self.wave;
+    }
+
+    /// Goes on after a step, or, if it did not converge, back to try it in two halves.
+    #[cfg_attr(optimised, inline(always))]
+    fn go_on(&mut self, converged: bool) {
+        if converged {
+            self.i += 1;
+        } else {
+            (self.i, self.n) = halve(self.i, self.n);
+        }
+    }
+}
+
+/// The solver for `L` voices at once: their capacitors and the equations that move them.
+#[derive(Debug, Clone)]
+pub(crate) struct Solver<const L: usize> {
+    circuits: [Circuit; L],
+    wirings: [Wiring; L],
+    parts: Parts<L>,
+    /// Capacitor voltages.
+    v: [[f64; L]; 4],
+    trail: Trail<L>,
+    /// The solver's matrix from the last step, which often still serves.
+    frozen: Frozen<L>,
+    /// The resonance amplifier's input at the last step's nodes, where the direct-loop equation
+    /// starts.
+    loop_in: [[f64; L]; 4],
+    hold: Hold<L>,
+    /// Steps are cut so that no pole turns further than this (radians) in one.
+    max_angle: f64,
+    /// How fast the saturators moved in the last step that are heard as they are.
+    speed: [f64; L],
+    effort: [Effort; L],
+}
+
+impl<const L: usize> Solver<L> {
+    pub fn new(circuits: [Circuit; L], poles: [[Pole; 4]; L]) -> Self {
+        let wirings = poles.map(Wiring::new);
+        Self {
+            parts: Parts::new(&circuits, &wirings),
+            circuits,
+            wirings,
+            v: [[0.0; L]; 4],
+            trail: Trail { start: [[0.0; L]; 4], nodes: [[[0.0; L]; 4]; 4], length: [f64::NAN; L] },
+            frozen: Frozen::default(),
+            loop_in: [[0.0; L]; 4],
+            hold: Hold::default(),
+            max_angle: Filter::MAX_ANGLE,
+            speed: [0.0; L],
+            effort: [Effort::default(); L],
+        }
+    }
+
+    pub fn reset(&mut self, voice: usize) {
+        self.trail.length[voice] = f64::NAN;
+        for p in 0..4 {
+            self.v[p][voice] = 0.0;
+            (self.hold.square[p][voice], self.hold.work[p][voice]) = (0.0, 0.0);
+            (self.hold.from[p][voice], self.hold.to[p][voice]) = (1.0, 1.0);
+        }
+    }
+
+    #[inline]
+    pub fn set_poles(&mut self, voice: usize, poles: [Pole; 4]) {
+        if self.wirings[voice].poles != poles {
+            self.wirings[voice] = Wiring::new(poles);
+            self.parts = Parts::new(&self.circuits, &self.wirings);
+            for p in 0..4 {
+                self.v[p][voice] *= self.parts.connected[p][voice];
+            }
+            self.trail.length[voice] = f64::NAN;
+            self.frozen = Frozen::default();
+        }
+    }
+
+    pub fn set_circuit(&mut self, voice: usize, circuit: Circuit) {
+        if self.circuits[voice] != circuit {
+            self.circuits[voice] = circuit;
+            self.parts = Parts::new(&self.circuits, &self.wirings);
+            if circuit.pitch_hold <= 0.0 {
+                for p in 0..4 {
+                    (self.hold.from[p][voice], self.hold.to[p][voice]) = (1.0, 1.0);
+                }
+            }
+        }
+    }
+
+    pub fn set_max_angle(&mut self, radians: f64) {
+        self.max_angle = radians.clamp(0.05, 1.0);
+    }
+
+    pub fn circuit(&self, voice: usize) -> &Circuit {
+        &self.circuits[voice]
+    }
+
+    pub fn poles(&self, voice: usize) -> [Pole; 4] {
+        self.wirings[voice].poles
+    }
+
+    pub fn effort(&self, voice: usize) -> Effort {
+        self.effort[voice]
+    }
+
+    pub fn capacitors(&self, voice: usize) -> [f64; 4] {
+        [0, 1, 2, 3].map(|p| self.v[p][voice])
+    }
+
+    /// How many of the largest steps the poles need for a tick, for each voice.
+    ///
+    /// That depends on the fastest that anything in the filter moves, which is usually the fastest
+    /// pole. The natural frequencies of a loop of equal poles solve `(s + 1)ⁿ = k sʰ` for `n` connected
+    /// poles, `h` of them high-pass, in units of the cutoff. With a single low-pass one of them is a
+    /// runaway no faster than `s = k − n`, which only the resonance amplifier's ceiling stops
+    /// (`runaway_rate_le` in the proofs). The other mixtures stay near the cutoff.
+    ///
+    /// With poles spread apart the runaway can reach `k − 1` times the low-pass. If that is slow, so is
+    /// the runaway. If not, following it as closely as a pole would cost more than it gains, and
+    /// `k − n + 1` times the fastest pole is a compromise (`MATH_SPEC.md`, section 5).
+    #[cfg_attr(optimised, inline(always))]
+    fn paces<F: Field<L>>(&self, moves: Moves<'_, L>) -> [f64; L] {
+        let Moves { from, to, begin, length } = moves;
+        let zero = F::Each::splat(0.0);
+        let (begin, end) = (F::Each::splat(begin), F::Each::splat(begin + length));
+        let (mut fastest, mut low) = (zero, zero);
+        for p in 0..4 {
+            let pole =
+                highest(&from.pole[p], &to.pole[p], begin, end) * F::Each::load(&self.parts.connected[p]);
+            fastest = fastest.max(pole);
+            low = low + pole * F::Each::load(&self.parts.lone_low[p]);
+        }
+        let k = highest(&from.resonance, &to.resonance, begin, end);
+        let runaway =
+            ((k - F::Each::load(&self.parts.lone_high)) * fastest).min((k - F::Each::splat(1.0)) * low);
+        let mut pace = fastest.max(runaway) * F::Each::splat(1.0 / self.max_angle);
+        if (from.heard | to.heard) & self.parts.shallow != 0 {
+            // With so little behind them, the poles are heard at their full speed, and more if they
+            // add up. If a saturator is heard as well, it will be about as fast as it was.
+            let bare = share::<F, L>(&self.parts.shallow_points, from, to);
+            let speed = F::Each::load(&self.speed) * F::Each::splat(1.0 / self.most_moved());
+            pace = F::Each::pick(F::Each::splat(0.0).below(bare), (pace + pace).max(speed), pace);
+        }
+        pace.store()
+    }
+
+    /// The most that a saturator may move in a step if it is heard as it is.
+    #[cfg_attr(optimised, inline(always))]
+    fn most_moved(&self) -> f64 {
+        2.0 * self.max_angle
+    }
+
+    /// The same for a unit of the input's slope.
+    ///
+    /// The input goes through its own stage and into the first cell. If the loop has no low-pass, or its
+    /// amplifier compensates for the input, it gets there too, and parts of it may be heard directly.
+    /// Each of these saturates at a level of its own, and the steps have to be small enough for the
+    /// lowest.
+    #[cfg_attr(optimised, inline(always))]
+    fn hurry<F: Field<L>>(&self, moves: Moves<'_, L>) -> [f64; L] {
+        let Moves { from, to, .. } = moves;
+        let gain = F::Each::load(&from.gain).max(F::Each::load(&to.gain));
+        let mut inside = F::Each::load(&self.parts.per_headroom).max(F::Each::load(&self.parts.per_loop));
+        if (from.heard | to.heard) & ((1 << self.parts.exposed) - 1) != 0 {
+            let heard = share::<F, L>(&self.parts.reaches, from, to);
+            inside = inside.max(heard * F::Each::load(&self.parts.per_output));
+        }
+        let fastest = F::Each::load(&self.parts.per_input).max(inside * gain);
+        (fastest * F::Each::splat(1.0 / (1.6 * self.max_angle))).store()
+    }
+
+    /// Runs the circuits of all voices that are `awake` (a bit for each) for one tick and adds their
+    /// outputs' moments to `out`.
+    #[cfg_attr(optimised, inline(always))]
+    pub fn tick<F: Field<L>>(
+        &mut self,
+        awake: u32,
+        x: [&Excitation; L],
+        moves: Moves<'_, L>,
+        stages: Option<&dyn Stages<L>>,
+        out: &mut Spectrum<L>,
+    ) {
+        let mut paces = self.paces::<F>(moves);
+        if self.parts.held {
+            // a cell whose bias is raised is that much faster
+            for l in 0..L {
+                let bias = |p: usize| self.hold.from[p][l].max(self.hold.to[p][l]);
+                paces[l] *= bias(0).max(bias(1)).max(bias(2).max(bias(3)));
+            }
+        }
+        // what the input reaches directly may move by a little more in a step than a pole may turn
+        let hurry = self.hurry::<F>(moves);
+        let mut walks: [Walk<'_>; L] = std::array::from_fn(|l| Walk::new(x[l], paces[l], hurry[l]));
+        loop {
+            let mut legs = Legs {
+                going: 0,
+                last_resort: 0,
+                at: [0.0; L],
+                length: [0.0; L],
+                part: [None; L],
+                wave: [[0.0; 4]; L],
+            };
+            for l in 0..L {
+                if awake >> l & 1 != 0 {
+                    // the trajectory has a corner at an edge, so it does not go on from there
+                    walks[l].leg(l, &mut legs, &mut self.trail.length[l]);
+                }
+            }
+            if legs.going == 0 {
+                break;
+            }
+            let kept = if F::Voice::SPECIAL && self.parts.kinds == [Kind::Low; 4] {
+                self.step::<F, true>(&legs, moves, stages, out)
+            } else {
+                self.step::<F, false>(&legs, moves, stages, out)
+            };
+            for l in 0..L {
+                if legs.going >> l & 1 != 0 {
+                    walks[l].go_on(kept >> l & 1 != 0);
+                }
+            }
+        }
+        if self.parts.held {
+            for l in 0..L {
+                if awake >> l & 1 != 0 {
+                    self.hold.advance(l, self.parts.pitch_hold[l], self.parts.headroom[l]);
+                }
+            }
+        }
+    }
+
+    /// One Gauss step for each voice that has one to do. Returns those that are done with it, a bit
+    /// for each; for the others nothing has changed.
+    #[cfg_attr(optimised, inline(always))]
+    fn step<F: Field<L>, const PLAIN: bool>(
+        &mut self,
+        legs: &Legs<L>,
+        moves: Moves<'_, L>,
+        stages: Option<&dyn Stages<L>>,
+        out: &mut Spectrum<L>,
+    ) -> u32 {
+        let (at, length) = (F::Each::load(&legs.at), F::Each::load(&legs.length));
+        let time = F::nodes(&C).mul_add(F::each(length), F::each(at));
+        let mut start = [F::Each::splat(0.0); 4];
+        for p in 0..4 {
+            start[p] = F::Each::load(&self.v[p]);
+        }
+        let wave = F::four_each(&legs.wave);
+        let cells = Cells::<F, L, PLAIN>::new(&self.parts, &self.hold, moves, time, length, wave, start);
+
+        // First guess: the last step's trajectory, continued.
+        let same_length = (F::Each::load(&self.trail.length) - length).abs().below(F::Each::splat(1e-9));
+        let mut v = [F::splat(0.0); 4];
+        if F::Each::bits(same_length) != 0 {
+            for p in 0..4 {
+                v[p] = F::pick(same_length, self.trail.next(p), F::each(start[p]));
+            }
+        } else {
+            v = start.map(F::each);
+        }
+        let mut now = Angles::new(F::load(&self.loop_in));
+        let (converged, passes) = cells.solve(&mut self.frozen, legs.going, &mut v, &mut now);
+
+        let (mut y, way) = cells.output(moves, &v, &mut now);
+
+        // What is heard as it comes has to be followed closely. A step that cannot be any shorter has to
+        // do as it is.
+        let followed = F::Each::bits(way.below(F::Each::splat(self.most_moved())));
+        let kept = legs.going & (converged & followed | legs.last_resort);
+        let mut ends = [F::Each::splat(0.0); 4];
+        for p in 0..4 {
+            ends[p] = start[p] + v[p].dot(&END);
+        }
+        for l in 0..L {
+            self.effort[l].passes += u64::from(legs.going >> l & 1) * u64::from(passes);
+            self.effort[l].steps += u64::from(kept >> l & 1);
+        }
+        if kept & !converged != 0 {
+            for l in 0..L {
+                if (kept & !converged) >> l & 1 != 0 {
+                    self.effort[l].guarded += 1;
+                    self.guard::<F>(l, legs.length[l], moves, &start, &mut ends, &mut v);
+                }
+            }
+            (y, _) = cells.output(moves, &v, &mut now);
+        }
+        if kept != legs.going {
+            for l in 0..L {
+                if (legs.going & !kept) >> l & 1 != 0 {
+                    self.effort[l].halved += 1;
+                    self.trail.length[l] = f64::NAN;
+                }
+            }
+        }
+        self.trail.keep(&mut self.v, kept, start, ends, &v, length);
+        let keep = F::Each::mask(kept);
+        self.speed = F::Each::pick(keep, way / length, F::Each::load(&self.speed)).store();
+        if self.parts.any_direct {
+            self.loop_in = F::pick(keep, now.loop_in, F::load(&self.loop_in)).store();
+        }
+        if self.parts.held {
+            for p in 0..4 {
+                let turn = cells.flow_scale[p].dot(&B) * cells.per_headroom;
+                let current = (now.t[p] - each(&self.parts.tanh_offset[p])) * each(&self.parts.headroom);
+                let (square, work) = (now.e[p] * now.e[p], now.e[p] * current);
+                self.hold.observe(p, keep, turn, square.dot(&B), work.dot(&B));
+            }
+        }
+        let mut y = y.apart().map(Simd::to_array);
+        if let Some(stages) = stages {
+            let mut time = [C; L];
+            for l in 0..L {
+                let from = <F::Voice as Simd>::splat(legs.at[l].mul_add(moves.length, moves.begin));
+                let across = <F::Voice as Simd>::splat(legs.length[l] * moves.length);
+                time[l] = Simd::mul_add(F::Voice::new(C), across, from).to_array();
+            }
+            stages.shape(kept, &time, &mut y);
+        }
+        for l in 0..L {
+            if kept >> l & 1 != 0 {
+                out.add(l, legs.at[l], legs.length[l], legs.part[l], F::Voice::new(y[l]));
+            }
+        }
+        kept
+    }
+
+    /// Holds one voice's voltages to the bound every exact solution obeys (`cell_step_bounded` in
+    /// `proofs/ExcoProofs.lean`): after a step, `|v|` is at most the larger of `|v₀|` and
+    /// `|input| + c₄ · angle · current`. An exact solution is therefore never altered.
+    #[cold]
+    #[inline(never)]
+    fn guard<F: Field<L>>(
+        &self,
+        voice: usize,
+        length: f64,
+        moves: Moves<'_, L>,
+        start: &[F::Each; 4],
+        ends: &mut [F::Each; 4],
+        v: &mut [F; 4],
+    ) {
+        let (parts, hold, l) = (&self.parts, &self.hold, voice);
+        let largest = |from: &[f64; L], to: &[f64; L]| from[l].abs().max(to[l].abs());
+        let Moves { from, to, .. } = moves;
+        let mut input = largest(&from.gain, &to.gain) * parts.input_ceiling[l]
+            + largest(&from.resonance, &to.resonance) * parts.feedback_ceiling[l];
+        for p in 0..4 {
+            let angle = length * largest(&from.pole[p], &to.pole[p]) * hold.from[p][l].max(hold.to[p][l]);
+            let reach = C[3] * angle * parts.headroom[l] * (1.0 + parts.tanh_offset[p][l].abs());
+            let (mut end, mut nodes) = (ends[p].store(), v[p].store());
+            let bound = (input + reach).max(start[p].store()[l].abs());
+            // `clamp` would keep a NaN
+            end[l] = if end[l].abs() <= bound { end[l] } else { bound.copysign(end[l]) };
+            for node in &mut nodes {
+                node[l] = end[l];
+            }
+            (ends[p], v[p]) = (F::Each::load(&end), F::load(&nodes));
+            let inside = bound + reach;
+            input = if self.wirings[l].poles[p] == Pole::Low { inside } else { input + inside };
+        }
+    }
+}
+
+impl<const L: usize> Trail<L> {
+    /// Notes where the voices that are `kept`, a bit for each, have got to.
+    #[cfg_attr(optimised, inline(always))]
+    fn keep<F: Field<L>>(
+        &mut self,
+        voltages: &mut [[f64; L]; 4],
+        kept: u32,
+        mut start: [F::Each; 4],
+        mut ends: [F::Each; 4],
+        v: &[F; 4],
+        mut length: F::Each,
+    ) {
+        // A dying voltage is let go long before it gets so small that arithmetic slows down.
+        const NOTHING: f64 = 1e-60;
+        let mut nodes = *v;
+        for p in 0..4 {
+            let faint = ends[p].abs().below(F::Each::splat(NOTHING));
+            if F::Each::bits(faint) != 0 {
+                let gone = F::Each::both(faint, v[p].power().below(F::Each::splat(NOTHING * NOTHING)));
+                let zero = F::Each::splat(0.0);
+                ends[p] = F::Each::pick(gone, zero, ends[p]);
+                start[p] = F::Each::pick(gone, zero, start[p]);
+                nodes[p] = F::pick(gone, F::splat(0.0), nodes[p]);
+            }
+        }
+        if kept != all::<L>() {
+            let mask = F::Each::mask(kept);
+            for p in 0..4 {
+                ends[p] = F::Each::pick(mask, ends[p], F::Each::load(&voltages[p]));
+                start[p] = F::Each::pick(mask, start[p], F::Each::load(&self.start[p]));
+                nodes[p] = F::pick(mask, nodes[p], F::load(&self.nodes[p]));
+            }
+            length = F::Each::pick(mask, length, F::Each::load(&self.length));
+        }
+        for p in 0..4 {
+            voltages[p] = ends[p].store();
+            self.start[p] = start[p].store();
+            self.nodes[p] = nodes[p].store();
+        }
+        self.length = length.store();
+    }
+
+    /// Pole `p`'s trajectory at the nodes of the next step: the quartic through this one's start
+    /// and nodes, continued.
+    #[cfg_attr(optimised, inline(always))]
+    fn next<F: Field<L>>(&self, p: usize) -> F {
+        let [head, rest @ ..] = &CONTINUE;
+        F::nodes(head).mul_add(each(&self.start[p]), F::load(&self.nodes[p]).columns(rest))
+    }
+}
+
+/// A bit for every voice.
+#[cfg_attr(optimised, inline(always))]
+pub(crate) const fn all<const L: usize>() -> u32 {
+    (1 << L) - 1
+}
+
+/// The equations of one step.
+///
+/// `PLAIN` is for four low-pass poles in every voice, by far the most common filter: knowing them in
+/// advance saves looking up each pole's switch all the time.
+struct Cells<'a, F: Field<L>, const L: usize, const PLAIN: bool> {
+    parts: &'a Parts<L>,
+    direct: Option<Mask<F, L>>,
+    /// The nodes' times, in blocks.
+    time: F,
+    start: [F::Each; 4],
+    /// What the loop gets from the input stage.
+    input: F,
+    /// The loop's gain on `tanh(y / ceiling)`, per volt and as it is.
+    loop_gain: F,
+    loop_swing: F,
+    /// Each cell's charge per unit of `tanh`.
+    flow_scale: [F; 4],
+    per_headroom: F::Each,
+    per_feedback: F::Each,
+}
+
+/// The saturators' states.
+struct Angles<F> {
+    /// The cells' input voltages, and the `tanh` of their angles `e / headroom + offset`.
+    e: [F; 4],
+    t: [F; 4],
+    /// The resonance amplifier's input, if the loop is direct, and the `tanh` of its angle.
+    loop_in: F,
+    loop_t: F,
+}
+
+impl<F: Copy> Angles<F> {
+    #[cfg_attr(optimised, inline(always))]
+    fn new<const L: usize>(loop_in: F) -> Self
+    where
+        F: Field<L>,
+    {
+        let zero = F::splat(0.0);
+        Self { e: [zero; 4], t: [zero; 4], loop_in, loop_t: zero }
+    }
+}
+
+impl<'a, F: Field<L>, const L: usize, const PLAIN: bool> Cells<'a, F, L, PLAIN> {
+    #[cfg_attr(optimised, inline(always))]
+    fn new(
+        parts: &'a Parts<L>,
+        hold: &Hold<L>,
+        moves: Moves<'_, L>,
+        time: F,
+        length: F::Each,
+        wave: [F::Each; 4],
+        start: [F::Each; 4],
+    ) -> Self {
+        let one = F::Each::splat(1.0);
+        let Moves { from, to, .. } = moves;
+        let block = time.mul_add(F::splat(moves.length), F::splat(moves.begin));
+        let raw = F::each(wave[3])
+            .mul_add(time, F::each(wave[2]))
+            .mul_add(time, F::each(wave[1]))
+            .mul_add(time, F::each(wave[0]));
+        let input = (raw * each(&parts.per_input)).tanh()
+            * ramp(block, &from.gain, &to.gain, F::Each::load(&parts.input_ceiling));
+        let loop_gain = ramp(block, &from.resonance, &to.resonance, F::Each::load(&parts.sign));
+        let mut flow_scale = [F::splat(0.0); 4];
+        for p in 0..4 {
+            let scale = length * F::Each::load(&parts.connected[p]) * F::Each::load(&parts.headroom);
+            flow_scale[p] = ramp(block, &from.pole[p], &to.pole[p], scale);
+            if parts.held {
+                flow_scale[p] = flow_scale[p] * ramp(time, &hold.from[p], &hold.to[p], one);
+            }
+        }
+        Self {
+            parts,
+            direct: if !PLAIN && parts.any_direct { Some(F::Each::mask(parts.direct)) } else { None },
+            time: block,
+            start,
+            input,
+            loop_gain,
+            loop_swing: loop_gain * each(&parts.feedback_ceiling),
+            flow_scale,
+            per_headroom: F::Each::load(&parts.per_headroom),
+            per_feedback: F::Each::load(&parts.per_feedback),
+        }
+    }
+
+    #[cfg_attr(optimised, inline(always))]
+    fn kinds(&self) -> [Kind; 4] {
+        if PLAIN { [Kind::Low; 4] } else { self.parts.kinds }
+    }
+
+    /// Improves `v` until every voice that is `going` has converged, or no more is allowed. Returns
+    /// which have, a bit for each, and the number of passes. `now` is left as of the start of the
+    /// last pass.
+    #[cfg_attr(optimised, inline(always))]
+    fn solve(&self, frozen: &mut Frozen<L>, going: u32, v: &mut [F; 4], now: &mut Angles<F>) -> (u32, u32) {
+        let kinds = self.kinds();
+        let tolerance = F::Each::load(&self.parts.tolerance);
+        let mut slopes = frozen.slopes::<F>();
+        let mut update = [F::splat(0.0); 4];
+        let mut going_on = going;
+        let mut little = false;
+        let mut last = F::Each::splat(0.0);
+        let mut passes = 0;
+        loop {
+            let miss = if little { self.remainder(&slopes, &update, now) } else { self.evaluate(v, now) };
+            if passes == 0 {
+                let current = Slopes::read(
+                    &self.flow_scale,
+                    self.per_headroom,
+                    &now.t,
+                    self.loop_gain,
+                    now.loop_t,
+                    self.direct,
+                );
+                if going & !F::Each::bits(current.near(&slopes)) != 0 {
+                    frozen.renew::<F>(kinds, self.direct, current);
+                    slopes = frozen.slopes::<F>();
+                }
+            }
+            update = frozen.solve::<F>(kinds, &miss);
+            let mut moved = F::Each::splat(0.0);
+            for p in 0..4 {
+                v[p] = v[p] + update[p];
+                moved = moved + update[p].power();
+            }
+            passes += 1;
+            // Each pass shrinks the error by about the same factor, seen from the second pass on.
+            // Before that it is taken to be 1/40, more than was ever measured. All of it squared.
+            // A NaN counts as not converged.
+            let calm = if passes == 1 {
+                (moved * F::Each::splat(1.0 / 1600.0)).below(tolerance)
+            } else {
+                F::Each::both((moved * moved).below(tolerance * last), moved.below(last))
+            };
+            going_on &= !F::Each::bits(calm);
+            if going_on == 0 || passes == Self::MAX_PASSES {
+                return (going & !going_on, passes);
+            }
+            last = moved;
+            // No angle moves by more than this many times the largest voltage.
+            let steep = (slopes.loop_.abs() + F::Each::splat(5.0)) * self.per_headroom.max(self.per_feedback);
+            let turned = moved * steep * steep;
+            little =
+                self.direct.is_none() && going_on & !F::Each::bits(turned.below(F::Each::splat(9e-6))) == 0;
+        }
+    }
+
+    /// Passes after which a step is halved. Typical steps take one to three.
+    const MAX_PASSES: u32 = 12;
+
+    /// How far each voltage is from its own equation `V = v₀ + A · flow`.
+    #[cfg_attr(optimised, inline(always))]
+    fn evaluate(&self, v: &[F; 4], now: &mut Angles<F>) -> Miss<F::Pair> {
+        let parts = self.parts;
+        // The loop: the last pole's output through the resonance amplifier.
+        let mut y = self.fed_back(v);
+        if let Some(direct) = self.direct {
+            now.loop_in = self.close_direct_loop(direct, y, now.loop_in);
+            y = F::pick(direct, now.loop_in, y);
+        }
+        now.loop_t = (y * F::each(self.per_feedback)).tanh();
+        let mut signal = self.loop_swing.mul_add(now.loop_t, self.input);
+        for p in 0..4 {
+            now.e[p] = signal - v[p];
+            signal = self.kinds()[p].output(signal, v[p]);
+        }
+        let mut miss = [Complex::splat(0.0); 4];
+        for p in 0..4 {
+            now.t[p] = now.e[p].mul_add(F::each(self.per_headroom), each(&parts.offset[p])).tanh();
+            let error = self.flow(p, now.t[p]).columns(&A) + (F::each(self.start[p]) - v[p]);
+            miss[p] = error.into_eigen();
+        }
+        Miss::Voltage(miss)
+    }
+
+    /// The same after a small `update` of the voltages, from the change alone: the last pass has
+    /// solved its linear equations exactly, so all that is left is what the saturators did beyond
+    /// their slopes. It takes half the work, and loses no digits to large numbers that cancel.
+    #[cfg_attr(optimised, inline(always))]
+    fn remainder(&self, slopes: &Slopes<F::Each>, update: &[F; 4], now: &mut Angles<F>) -> Miss<F::Pair> {
+        let kinds = self.kinds();
+        let y = around_loop(kinds, update);
+        let bent = now.loop_t.tanh_change(y * F::each(self.per_feedback));
+        now.loop_t = now.loop_t + bent;
+        // the change of each cell's input, and what the linear equations took it for
+        let mut signal = self.loop_swing * bent;
+        let mut linear = y * F::each(slopes.loop_);
+        let mut miss = [Complex::splat(0.0); 4];
+        for p in 0..4 {
+            let e = signal - update[p];
+            let bent = now.t[p].tanh_change(e * F::each(self.per_headroom));
+            now.t[p] = now.t[p] + bent;
+            now.e[p] = now.e[p] + e;
+            let excess = self.flow_scale[p] * bent - (linear - update[p]) * F::each(slopes.cell[p]);
+            miss[p] = excess.into_eigen();
+            linear = kinds[p].output(linear, update[p]);
+            signal = kinds[p].output(signal, update[p]);
+        }
+        Miss::Current(miss)
+    }
+
+    /// A cell's charge at each node, from the `tanh` of its angle.
+    #[cfg_attr(optimised, inline(always))]
+    fn flow(&self, p: usize, t: F) -> F {
+        self.flow_scale[p] * (t - each(&self.parts.tanh_offset[p]))
+    }
+
+    /// What the resonance amplifier gets from the voltages: the last pole's output for a loop
+    /// input of 0, less its share of the input.
+    #[cfg_attr(optimised, inline(always))]
+    fn fed_back(&self, v: &[F; 4]) -> F {
+        let y = around_loop(self.kinds(), v);
+        if self.parts.compensated { y - self.input * each(&self.parts.compensation) } else { y }
+    }
+
+    /// Four high-pass poles pass the input straight round the loop. Solves
+    /// `y = target + k · ceiling · tanh(y / ceiling)` for `y`, with `k ≤ 0`, starting from `guess`.
+    ///
+    /// For `y ≥ 0` the equation's left side minus its right is increasing and concave, so Newton's
+    /// method gets below the root in one step from anywhere and then climbs to it without
+    /// overshooting (`loop_newton_climbs` in `proofs/ExcoProofs.lean`).
+    #[cfg_attr(optimised, inline(always))]
+    fn close_direct_loop(&self, direct: Mask<F, L>, fed_back: F, guess: F) -> F {
+        let (zero, one) = (F::splat(0.0), F::splat(1.0));
+        let target = F::pick(direct, self.input + fed_back, zero);
+        let size = target.abs();
+        let k = F::pick(direct, zero - self.loop_gain, zero).max(zero);
+        let swing = k * each(&self.parts.feedback_ceiling);
+        // the root lies above both the unsaturated and the saturated solution
+        let least = (size / (one + k)).max(size - swing);
+        let mut y = guess.abs().max(least);
+        for _ in 0..12 {
+            let t = (y * F::each(self.per_feedback)).tanh();
+            let next = (y + (size - y - swing * t) / k.mul_add(one - t * t, one)).max(least);
+            let step = (next - y) * F::each(self.per_feedback);
+            y = next;
+            // convergence is quadratic: the next step would be a millionth of a millionth
+            if step.peak() < 3e-6 {
+                break;
+            }
+        }
+        y.signed_like(target)
+    }
+
+    /// The output at the nodes: the points of the ladder, mixed.
+    ///
+    /// Also tells how far the saturators moved that are heard as they are, with no pole behind them to
+    /// smooth what they do: the length of the way of their angles, the longer one of two.
+    #[cfg_attr(optimised, inline(always))]
+    fn output(&self, moves: Moves<'_, L>, v: &[F; 4], now: &mut Angles<F>) -> (F, F::Each) {
+        let Moves { from, to, .. } = moves;
+        let (parts, one, heard) = (self.parts, F::Each::splat(1.0), from.heard | to.heard);
+        let mut y = F::splat(0.0);
+        let mut point = y;
+        let mut way = F::Each::splat(0.0);
+        // The loop's input is worked out only if some of it is heard directly.
+        if heard & ((1 << parts.exposed) - 1) != 0 {
+            let mut back = self.fed_back(v);
+            if let Some(direct) = self.direct {
+                now.loop_in = self.close_direct_loop(direct, back, now.loop_in);
+                back = F::pick(direct, now.loop_in, back);
+            }
+            let angle = back * F::each(self.per_feedback);
+            let heard = share::<F, L>(&parts.reaches, from, to);
+            way = F::Each::pick(F::Each::splat(0.0).below(heard), angle.way(), way);
+            point = self.loop_swing.mul_add(angle.tanh(), self.input);
+            y = point * ramp(self.time, &from.mix[0], &to.mix[0], one);
+        }
+        for p in 0..4 {
+            point = self.kinds()[p].output(point, v[p]);
+            if heard >> (p + 1) & 1 != 0 {
+                y = point.mul_add(ramp(self.time, &from.mix[p + 1], &to.mix[p + 1], one), y);
+            }
+        }
+        let angle = y * each(&parts.per_output);
+        if heard != Settings::<L>::ONLY_THE_LAST {
+            // a voice whose output is that of its last pole has nothing to add up
+            let sum = share::<F, L>(&[[1.0; L], [1.0; L], [1.0; L], [1.0; L], [0.0; L]], from, to);
+            way = way.max(F::Each::pick(F::Each::splat(0.0).below(sum), angle.way(), way));
+        }
+        (angle.tanh() * each(&parts.output_ceiling), way)
+    }
+}
+
+/// A number for each voice, at all four nodes.
+#[cfg_attr(optimised, inline(always))]
+fn each<F: Field<L>, const L: usize>(x: &[f64; L]) -> F {
+    F::each(F::Each::load(x))
+}
+
+/// The straight line with the values `from` at time 0 and `to` at time 1, times `scale`.
+#[cfg_attr(optimised, inline(always))]
+fn ramp<F: Field<L>, const L: usize>(time: F, from: &[f64; L], to: &[f64; L], scale: F::Each) -> F {
+    let (from, to) = (F::Each::load(from), F::Each::load(to));
+    time.mul_add(F::each((to - from) * scale), F::each(from * scale))
+}
+
+/// How much of the output comes from some points of the ladder at most: `points` is 1 for those,
+/// otherwise 0.
+#[cfg_attr(optimised, inline(always))]
+fn share<F: Field<L>, const L: usize>(
+    points: &[[f64; L]; 5],
+    from: &Settings<L>,
+    to: &Settings<L>,
+) -> F::Each {
+    let mut sum = F::Each::splat(0.0);
+    for i in 0..5 {
+        let weight = F::Each::load(&from.mix[i]).abs().max(F::Each::load(&to.mix[i]).abs());
+        sum = sum + weight * F::Each::load(&points[i]);
+    }
+    sum
+}
+
+/// The higher end of the part between `begin` and `end` of the line from `from` to `to`.
+#[cfg_attr(optimised, inline(always))]
+fn highest<E: Each<L>, const L: usize>(from: &[f64; L], to: &[f64; L], begin: E, end: E) -> E {
+    let (from, to) = (E::load(from), E::load(to));
+    let rise = to - from;
+    (from + rise * begin).max(from + rise * end)
+}
+
+/// What comes out of the last pole when the loop's input is 0.
+#[cfg_attr(optimised, inline(always))]
+fn around_loop<F: Field<L>, const L: usize>(kinds: [Kind; 4], v: &[F; 4]) -> F {
+    let mut y = F::splat(0.0);
+    for p in 0..4 {
+        y = kinds[p].output(y, v[p]);
+    }
+    y
 }
 
 /// The filter's solver: one voice's four capacitors and the equations that move them.
@@ -109,129 +1246,64 @@ impl Wiring {
 /// synthesizers want a [`Voice`](crate::Voice), which adds the way back to samples.
 #[derive(Debug, Clone)]
 pub struct Filter {
-    /// The fixed parts, as given.
-    given: Circuit,
-    /// The same with every level finite.
-    circuit: Circuit,
-    wiring: Wiring,
-    tanh_offset: [f64; 4],
-    /// The circuit's smallest level, against which errors are judged.
-    scale: f64,
-    /// Capacitor voltages.
-    v: [f64; 4],
-    /// The last step's start and node values, and its length; `None` after a jump.
-    last: Option<Trail>,
-    /// The solver's matrix from the last step, which often still serves.
-    frozen: Frozen,
-    /// The resonance amplifier's input at the last step's nodes, where the direct-loop equation
-    /// starts.
-    loop_in: Nodes,
-    hold: Hold,
-    /// Steps are cut so that no pole turns further than this (radians) in one.
-    max_angle: f64,
-    effort: Effort,
-    #[cfg(target_arch = "x86_64")]
-    avx2: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Trail {
-    start: [f64; 4],
-    nodes: [Nodes; 4],
-    length: f64,
+    pub(crate) solver: Solver<1>,
 }
 
 impl Filter {
-    /// Passes after which a step is halved. Typical steps take one to three.
-    const MAX_PASSES: u32 = 12;
-    /// The iteration ends when the estimated remaining error is below this part of the circuit's
-    /// smallest level.
-    const TOLERANCE: f64 = 1.43e-8;
     /// Default for [`Self::set_max_angle`].
-    pub const MAX_ANGLE: f64 = 0.8;
+    pub const MAX_ANGLE: f64 = 0.25;
 
     /// A filter with empty capacitors.
     #[must_use]
     pub fn new(circuit: Circuit, poles: [Pole; 4]) -> Self {
-        let finite = circuit.with_finite_levels();
-        Self {
-            given: circuit,
-            circuit: finite,
-            wiring: Wiring::new(poles),
-            tanh_offset: finite.offset.map(f64::tanh),
-            scale: circuit.smallest_level(),
-            v: [0.0; 4],
-            last: None,
-            frozen: Frozen::default(),
-            loop_in: [0.0; 4],
-            hold: Hold::default(),
-            max_angle: Self::MAX_ANGLE,
-            effort: Effort::default(),
-            #[cfg(target_arch = "x86_64")]
-            avx2: std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma"),
-        }
+        Self { solver: Solver::new([circuit], [poles]) }
     }
 
     /// Discharges the capacitors.
     pub fn reset(&mut self) {
-        self.v = [0.0; 4];
-        self.last = None;
-        self.hold = Hold::default();
+        self.solver.reset(0);
     }
 
     /// Flips the pole switches. The capacitors keep their voltages, as in hardware, except for
     /// those of disconnected poles, which are emptied.
     #[inline]
     pub fn set_poles(&mut self, poles: [Pole; 4]) {
-        if self.wiring.poles != poles {
-            self.wiring = Wiring::new(poles);
-            for p in 0..4 {
-                self.v[p] *= self.wiring.connected[p];
-            }
-            self.last = None;
-            self.frozen = Frozen::default();
-        }
+        self.solver.set_poles(0, poles);
     }
 
     /// Changes the fixed parts, for example as the circuit warms up.
     pub fn set_circuit(&mut self, circuit: Circuit) {
-        if self.given != circuit {
-            self.given = circuit;
-            self.circuit = circuit.with_finite_levels();
-            self.tanh_offset = self.circuit.offset.map(f64::tanh);
-            self.scale = circuit.smallest_level();
-        }
+        self.solver.set_circuit(0, circuit);
     }
 
     /// Accuracy against cost: a step never turns a pole further than `radians`. Halving it lowers
     /// the error at high cutoffs by about 48 dB.
     pub fn set_max_angle(&mut self, radians: f64) {
-        self.max_angle = radians.clamp(0.05, 1.0);
+        self.solver.set_max_angle(radians);
     }
 
     /// The fixed parts, as given.
     #[must_use]
-    #[allow(clippy::misnamed_getters)] // the other one has its infinities replaced
     pub fn circuit(&self) -> &Circuit {
-        &self.given
+        self.solver.circuit(0)
     }
 
     /// The pole switches.
     #[must_use]
     pub fn poles(&self) -> [Pole; 4] {
-        self.wiring.poles
+        self.solver.poles(0)
     }
 
     /// Work done since the filter was made.
     #[must_use]
     pub fn effort(&self) -> Effort {
-        self.effort
+        self.solver.effort(0)
     }
 
     /// Capacitor voltages.
     #[must_use]
     pub fn capacitors(&self) -> [f64; 4] {
-        self.v
+        self.solver.capacitors(0)
     }
 
     /// Runs the circuit for one tick and adds the output's Legendre moments to `out`.
@@ -248,409 +1320,46 @@ impl Filter {
         stage: &impl Stage,
         out: &mut Moments,
     ) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        if self.avx2 {
-            // SAFETY: `avx2` is set only when the CPU has both features.
-            unsafe { self.tick_avx2(x, from, to, stage, out) }
-        } else {
-            self.run::<Portable>(x, from, to, stage, out)
-        }
-        #[cfg(target_arch = "aarch64")]
-        return self.run::<crate::simd::neon::Neon>(x, from, to, stage, out);
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        self.run::<Portable>(x, from, to, stage, out)
+        self.tick_with(x, from, to, std::array::from_ref(stage), out)
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    fn tick_avx2(
+    /// The same without knowing the stage, so that it is compiled here.
+    fn tick_with(
         &mut self,
         x: &Excitation,
         from: &Controls,
         to: &Controls,
-        stage: &impl Stage,
+        stages: &dyn Stages<1>,
         out: &mut Moments,
     ) -> bool {
-        self.run::<crate::simd::avx::Avx>(x, from, to, stage, out)
-    }
-
-    #[inline(always)]
-    fn run<S: Simd>(
-        &mut self,
-        x: &Excitation,
-        from: &Controls,
-        to: &Controls,
-        stage: &impl Stage,
-        out: &mut Moments,
-    ) -> bool {
-        let mut wave = x.smooth();
-        let pole = std::array::from_fn(|p| {
-            self.wiring.connected[p] * from.pole[p].max(to.pole[p]) * self.hold.from[p].max(self.hold.to[p])
-        });
-        let allowances = self.wiring.fastest(pole, from.resonance.max(to.resonance)) / self.max_angle;
-        let mut begin = 0.0;
-        let mut wide = false;
-        let mut edges = x.edges().iter();
-        loop {
-            let edge = edges.next();
-            let end = edge.map_or(1.0, |e| e.t);
-            let span = end - begin;
-            if span > 1e-12 {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let mut n = step_count((allowances * span) as u32);
-                let mut i = 0;
-                while i < n {
-                    let length = span / f64::from(n);
-                    let at = f64::from(i) * length + begin;
-                    let finer = halve(i, n);
-                    if self.step::<S>(at, length, &wave, from, to, finer.1 == n, stage, out) {
-                        i += 1;
-                    } else {
-                        (i, n) = finer;
-                        self.effort.halved += 1;
-                    }
-                }
-                wide |= n > 1 || span < 1.0;
-            }
-            let Some(edge) = edge else { break };
-            wave[0] += edge.jump - edge.bend * edge.t;
-            wave[1] += edge.bend;
-            // the trajectory has a corner here, so it does not continue the last step's
-            self.last = None;
-            begin = end;
-        }
-        self.hold.advance(self.circuit.pitch_hold, self.circuit.headroom);
-        wide
-    }
-
-    /// One Gauss step of `length` ticks from time `at`. Returns `false`, with nothing changed, if
-    /// the iteration did not converge, unless `last_resort` asks for a result anyway.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn step<S: Simd>(
-        &mut self,
-        at: f64,
-        length: f64,
-        wave: &[f64; 4],
-        from: &Controls,
-        to: &Controls,
-        last_resort: bool,
-        stage: &impl Stage,
-        out: &mut Moments,
-    ) -> bool {
-        let circuit = self.circuit;
-        let Wiring { high, connected, sign, direct, exposed, .. } = self.wiring;
-        let per_headroom = S::splat(1.0 / circuit.headroom);
-        let per_ceiling = S::splat(1.0 / circuit.feedback_ceiling);
-        let offset = splat_each::<S>(circuit.offset);
-        let tanh_offset = splat_each::<S>(self.tanh_offset);
-        let tolerance = Self::TOLERANCE * self.scale;
-        let start = self.v;
-
-        // Everything known in advance, at the four nodes.
-        let time = S::new(C).mul_add(S::splat(length), S::splat(at));
-        let raw = S::splat(wave[3])
-            .mul_add(time, S::splat(wave[2]))
-            .mul_add(time, S::splat(wave[1]))
-            .mul_add(time, S::splat(wave[0]));
-        let input = tanh(raw * S::splat(1.0 / circuit.input_ceiling))
-            * ramp(time, from.gain * circuit.input_ceiling, to.gain * circuit.input_ceiling);
-        // The resonance amplifier reads the last pole's output less this much of the input.
-        let reference = input * S::splat(circuit.compensation);
-        // The loop's gain on `tanh(y / ceiling)`, and per volt.
-        let loop_gain = ramp(time, sign * from.resonance, sign * to.resonance);
-        let loop_swing = loop_gain * S::splat(circuit.feedback_ceiling);
-        let zero = S::splat(0.0);
-        let mut rate = [zero; 4];
-        for p in 0..4 {
-            let length = length * connected[p];
-            rate[p] = ramp(time, from.pole[p] * length, to.pole[p] * length);
-            if circuit.pitch_hold > 0.0 {
-                rate[p] = rate[p] * ramp(time, self.hold.from[p], self.hold.to[p]);
-            }
-        }
-
-        // First guess: the last step's trajectory, continued.
-        let mut v = match &self.last {
-            Some(trail) if (trail.length - length).abs() < 1e-9 => trail.next::<S>(),
-            _ => splat_each(start),
-        };
-
-        // Cell voltages `e`, their angles `e / headroom + offset`, and the angles' tanh.
-        let (mut e, mut angle, mut t) = ([zero; 4], [zero; 4], [zero; 4]);
-        let (mut loop_angle, mut loop_t) = (zero, zero);
-        let mut loop_in = S::new(self.loop_in);
-        let mut ladder = Ladder::<S>::load(&self.frozen);
-        let (mut passes, mut last_moved) = (0, 0.0);
-        let converged = loop {
-            // The loop: the last pole's output through the resonance amplifier.
-            let mut y = around_loop(high, zero, &v) - reference;
-            if direct {
-                loop_in = close_direct_loop(input + y, loop_gain, circuit.feedback_ceiling, loop_in);
-                y = loop_in;
-            }
-            loop_t = retanh(y * per_ceiling, &mut loop_angle, loop_t, passes == 0);
-            let mut signal = loop_swing.mul_add(loop_t, input);
-
-            // The cells, and how far each is from its own equation V = v₀ + A·(rate φ(e)).
-            let mut miss = [zero; 4];
-            for p in 0..4 {
-                e[p] = signal - v[p];
-                t[p] = retanh(e[p].mul_add(per_headroom, offset[p]), &mut angle[p], t[p], passes == 0);
-                let flow = rate[p] * S::splat(circuit.headroom) * (t[p] - tanh_offset[p]);
-                miss[p] = flow.columns(&A) + (S::splat(start[p]) - v[p]);
-                signal = if high[p] { e[p] } else { v[p] };
-            }
-
-            if passes == 0 {
-                let slopes = Slopes::read(direct, &rate, &t, loop_gain, loop_t);
-                if !slopes.near(&self.frozen.slopes) {
-                    self.frozen = Frozen::new::<S>(high, slopes);
-                    ladder = Ladder::load(&self.frozen);
-                }
-            }
-            let update = ladder.solve(high, &miss);
-            let mut moved = zero;
-            for p in 0..4 {
-                v[p] = v[p] + update[p];
-                moved = moved.max(update[p].abs());
-            }
-            passes += 1;
-            // Each pass shrinks the error by about the same factor, seen from the second pass on.
-            // A NaN counts as not converged.
-            let moved = moved.max_lane();
-            let shrink = if passes == 1 { 0.05 } else { moved / last_moved };
-            last_moved = moved;
-            if moved * shrink < tolerance && shrink < 1.0 {
-                break true;
-            }
-            if passes == Self::MAX_PASSES {
-                break false;
-            }
-        };
-        self.effort.passes += u64::from(passes);
-        if !converged && !last_resort {
-            self.last = None;
-            return false;
-        }
-        self.effort.steps += 1;
-
-        for p in 0..4 {
-            self.v[p] = start[p] + v[p].dot(&END);
-        }
-        if !converged {
-            self.effort.guarded += 1;
-            self.guard(start, length, from, to);
-            v = splat_each(self.v);
-        }
-        let mut start = start;
-        let mut nodes = [[0.0; 4]; 4];
-        for p in 0..4 {
-            // A dying voltage is let go long before it gets so small that arithmetic slows down.
-            const NOTHING: f64 = 1e-60;
-            if self.v[p].abs() < NOTHING && v[p].peak() < NOTHING {
-                (self.v[p], start[p]) = (0.0, 0.0);
-            } else {
-                nodes[p] = v[p].to_array();
-            }
-        }
-        self.last = Some(Trail { start, nodes, length });
-
-        // The output at the nodes: the points of the ladder, mixed. The loop's input is worked out
-        // only if some of it is heard directly.
-        let (weigh, weigh_to) = (&from.mix.0, &to.mix.0);
-        let mut point = zero;
-        if (0..exposed).any(|i| weigh[i] != 0.0 || weigh_to[i] != 0.0) {
-            let mut back = around_loop(high, zero, &v) - reference;
-            if direct {
-                back = close_direct_loop(input + back, loop_gain, circuit.feedback_ceiling, loop_in);
-                self.loop_in = back.to_array();
-            }
-            point = loop_swing.mul_add(tanh(back * per_ceiling), input);
-        }
-        let mut y = point * ramp(time, weigh[0], weigh_to[0]);
-        for p in 0..4 {
-            point = if high[p] { point - v[p] } else { v[p] };
-            y = point.mul_add(ramp(time, weigh[p + 1], weigh_to[p + 1]), y);
-        }
-        let y = tanh(y * S::splat(1.0 / circuit.output_ceiling)) * S::splat(circuit.output_ceiling);
-        project(at, length, time, stage.apply(time, y), out);
-
-        if circuit.pitch_hold > 0.0 {
-            for p in 0..4 {
-                let current = S::splat(circuit.headroom) * (t[p] - tanh_offset[p]);
-                self.hold.observe(p, rate[p].dot(&B), (e[p] * e[p]).dot(&B), (e[p] * current).dot(&B));
-            }
-        }
-        true
-    }
-
-    /// Holds the voltages to the bound every exact solution obeys (`cell_step_bounded` in
-    /// `proofs/ExcoProofs.lean`): after a step, `|v|` is at most the larger of `|v₀|` and
-    /// `|input| + c₄ · angle · current`. An exact solution is therefore never altered.
-    #[cold]
-    #[inline(never)]
-    fn guard(&mut self, start: [f64; 4], length: f64, from: &Controls, to: &Controls) {
-        let circuit = &self.circuit;
-        let mut input = from.gain.abs().max(to.gain.abs()) * circuit.input_ceiling
-            + from.resonance.max(to.resonance) * circuit.feedback_ceiling;
-        for p in 0..4 {
-            let angle = length * from.pole[p].max(to.pole[p]) * self.hold.from[p].max(self.hold.to[p]);
-            let reach = C[3] * angle * circuit.headroom * (1.0 + self.tanh_offset[p].abs());
-            let bound = (input + reach).max(start[p].abs());
-            // `clamp` would keep a NaN
-            self.v[p] = if self.v[p].abs() <= bound { self.v[p] } else { bound.copysign(self.v[p]) };
-            let inside = start[p].abs().max(bound) + reach;
-            input = if self.wiring.high[p] { input + inside } else { inside };
-        }
+        run(Tick { filter: self, x, from, to, stages, out })
     }
 }
 
-impl Trail {
-    /// The trajectory at the nodes of the next step.
-    #[inline(always)]
-    fn next<S: Simd>(&self) -> [S; 4] {
-        let [head, rest @ ..] = &CONTINUE;
-        let mut v = [S::splat(0.0); 4];
-        for p in 0..4 {
-            v[p] = S::new(self.nodes[p]).columns(rest) + S::new(*head) * S::splat(self.start[p]);
-        }
-        v
-    }
+/// [`Filter::tick`].
+struct Tick<'a> {
+    filter: &'a mut Filter,
+    x: &'a Excitation,
+    from: &'a Controls,
+    to: &'a Controls,
+    stages: &'a dyn Stages<1>,
+    out: &'a mut Moments,
 }
 
-impl Default for Hold {
-    fn default() -> Self {
-        Self { square: [0.0; 4], work: [0.0; 4], from: [1.0; 4], to: [1.0; 4] }
-    }
-}
-
-impl Hold {
-    /// Takes in one step's means of `e²` and `e φ(e)`, averaged over about two turns of the pole.
-    #[inline(always)]
-    fn observe(&mut self, p: usize, turn: f64, square: f64, work: f64) {
-        let blend = turn / (turn + 2.0 * std::f64::consts::TAU);
-        self.square[p] += blend * (square - self.square[p]);
-        self.work[p] += blend * (work - self.work[p]);
-        if self.square[p] < 1e-60 {
-            (self.square[p], self.work[p]) = (0.0, 0.0);
-        }
-    }
-
-    /// Sets the bias for the next tick. `⟨e φ⟩ / ⟨e²⟩` is a cell's large-signal gain, for a sine
-    /// exactly its describing function; dividing the bias by it cancels the sag.
-    #[inline(always)]
-    fn advance(&mut self, amount: f64, headroom: f64) {
-        self.from = self.to;
-        if amount > 0.0 {
-            // far below any signal; without one the gain is 1
-            let quiet = 2.5e-10 * headroom * headroom;
-            for p in 0..4 {
-                let gain = (self.work[p] + quiet) / (self.square[p] + quiet);
-                self.to[p] = (1.0 / gain.clamp(0.25, 1.0) - 1.0).mul_add(amount, 1.0);
-            }
-        } else {
-            self.to = [1.0; 4];
-        }
-    }
-}
-
-// The hot path uses plain loops, not `array.map`: a closure that is not inlined would lose the
-// caller's target features, and every intrinsic in it would become a function call.
-
-#[inline(always)]
-fn splat_each<S: Simd>(x: [f64; 4]) -> [S; 4] {
-    [S::splat(x[0]), S::splat(x[1]), S::splat(x[2]), S::splat(x[3])]
-}
-
-/// The straight line from `a` at the tick's start to `b` at its end.
-#[inline(always)]
-fn ramp<S: Simd>(time: S, a: f64, b: f64) -> S {
-    time.mul_add(S::splat(b - a), S::splat(a))
-}
-
-/// `tanh(angle)`. When the angle has hardly moved since the last pass, a short series replaces
-/// the exponential.
-#[inline(always)]
-fn retanh<S: Simd>(angle: S, last: &mut S, t: S, first: bool) -> S {
-    let moved = angle - *last;
-    *last = angle;
-    if !first && moved.peak() < 0.01 { tanh_shifted(t, moved) } else { tanh(angle) }
-}
-
-/// What comes out of the last pole when the loop's input is `u`.
-#[inline(always)]
-fn around_loop<S: Simd>(high: [bool; 4], u: S, v: &[S; 4]) -> S {
-    let mut y = u;
-    for p in 0..4 {
-        y = if high[p] { y - v[p] } else { v[p] };
-    }
-    y
-}
-
-/// Four high-pass poles pass the input straight round the loop. Solves
-/// `y = target + k · ceiling · tanh(y / ceiling)` for `y`, with `k ≤ 0`, starting from `guess`.
-///
-/// For `y ≥ 0` the equation's left side minus its right is increasing and concave, so Newton's
-/// method gets below the root in one step from anywhere and then climbs to it without
-/// overshooting (`loop_newton_climbs` in `proofs/ExcoProofs.lean`).
-#[inline(always)]
-fn close_direct_loop<S: Simd>(target: S, k: S, ceiling: f64, guess: S) -> S {
-    let one = S::splat(1.0);
-    let size = target.abs();
-    let k = (S::splat(0.0) - k).max(S::splat(0.0));
-    let swing = k * S::splat(ceiling);
-    let per_ceiling = S::splat(1.0 / ceiling);
-    // the root lies above both the unsaturated and the saturated solution
-    let least = (size / (one + k)).max(size - swing);
-    let mut y = guess.abs().max(least);
-    for _ in 0..12 {
-        let t = tanh(y * per_ceiling);
-        let next = (y + (size - y - swing * t) / k.mul_add(one - t * t, one)).max(least);
-        let step = next - y;
-        y = next;
-        // convergence is quadratic: the next step would be a millionth of a millionth
-        if step.peak() < 3e-6 * ceiling {
-            break;
-        }
-    }
-    let (y, target) = (y.to_array(), target.to_array());
-    S::new([
-        y[0].copysign(target[0]),
-        y[1].copysign(target[1]),
-        y[2].copysign(target[2]),
-        y[3].copysign(target[3]),
-    ])
-}
-
-/// Adds the moments of one step's output. A step that fills the tick gives the four moments of
-/// the cubic through its nodes; a shorter one is integrated against all sixteen polynomials by
-/// Gauss quadrature.
-#[inline(always)]
-fn project<S: Simd>(at: f64, length: f64, time: S, y: S, out: &mut Moments) {
-    /// `P_{d+1} = grow · x P_d − keep · P_{d−1}`, with `[grow, keep]` for each `d`.
-    const RECURRENCE: [[f64; 2]; MOMENTS] = {
-        let mut r = [[0.0; 2]; MOMENTS];
-        let mut d = 0;
-        while d < MOMENTS {
-            r[d] = [(2 * d + 1) as f64 / (d + 1) as f64, d as f64 / (d + 1) as f64];
-            d += 1;
-        }
-        r
-    };
-    #[allow(clippy::float_cmp)] // a step that fills the tick has exactly these
-    if at == 0.0 && length == 1.0 {
-        for (o, m) in out.iter_mut().zip(y.columns(&TO_MOMENTS).to_array()) {
+impl Job for Tick<'_> {
+    type Output = bool;
+    #[cfg_attr(optimised, inline(always))]
+    fn run<S: Simd>(self) -> bool {
+        let solver = &mut self.filter.solver;
+        let (from, to) = (Settings::new::<S>(&[*self.from]), Settings::new::<S>(&[*self.to]));
+        let moves = Moves { from: &from, to: &to, begin: 0.0, length: 1.0 };
+        let mut spectrum = Spectrum::new();
+        let stages = Some(self.stages).filter(|s| !s.are_nothing());
+        solver.tick::<S>(1, [self.x], moves, stages, &mut spectrum);
+        for (o, m) in self.out.iter_mut().zip(spectrum.moments[0][..spectrum.fours].as_flattened()) {
             *o += m;
         }
-        return;
-    }
-    let x = time * S::splat(2.0) - S::splat(1.0);
-    let weighted = (y * S::new(B) * S::splat(length)).to_array();
-    let (mut below, mut here) = (S::splat(0.0), S::splat(1.0));
-    for (o, [grow, keep]) in out.iter_mut().zip(RECURRENCE) {
-        *o += here.dot(&weighted);
-        (below, here) = (here, (x * S::splat(grow)).mul_add(here, S::splat(-keep) * below));
+        spectrum.fours > 1
     }
 }
 
@@ -658,7 +1367,7 @@ fn project<S: Simd>(at: f64, length: f64, time: S, y: S, out: &mut Moments) {
 mod tests {
     use super::*;
     use crate::circuit::Mix;
-    use crate::excitation::Edge;
+    use crate::simd::portable::Portable;
 
     /// `xorshift64*` in `0..1`.
     struct Random(u64);
@@ -690,7 +1399,7 @@ mod tests {
                 let mut out = [0.0; MOMENTS];
                 // the bound's fixed parts: loop input, and the most one step can overshoot
                 let input = 3.5 * circuit.input_ceiling + resonance * circuit.feedback_ceiling;
-                let reach = C[3] * angle.min(f.max_angle) * circuit.headroom * 1.05;
+                let reach = C[3] * angle.min(f.solver.max_angle) * circuit.headroom * 1.05;
                 for _ in 0..4_000 {
                     let from = to;
                     to = Controls {
@@ -709,9 +1418,9 @@ mod tests {
                         });
                     }
                     f.tick(&x, &from, &to, &(), &mut out);
-                    let mut signal = input;
+                    let (mut signal, v) = (input, f.capacitors());
                     for p in 0..4 {
-                        assert!(f.v[p].abs() <= signal + reach, "{poles:?} pole {p}: {}", f.v[p]);
+                        assert!(v[p].abs() <= signal + reach, "{poles:?} pole {p}: {}", v[p]);
                         let inside = signal + 2.0 * reach;
                         signal = if poles[p] == Pole::Low { inside } else { signal + inside };
                     }
@@ -724,38 +1433,43 @@ mod tests {
 
     #[test]
     fn the_guard_repairs_a_ruined_state() {
-        let mut f = Filter::new(Circuit::default(), [Pole::Low; 4]);
+        let f = Filter::new(Circuit::default(), [Pole::Low; 4]);
         let c = Controls { pole: [0.3; 4], resonance: 5.0, ..Controls::default() };
-        f.v = [f64::NAN, f64::INFINITY, -1e300, 0.5];
-        f.guard([0.0, 0.1, 0.2, 0.5], 1.0, &c, &c);
-        assert!(f.v.iter().all(|v| v.abs() < 8.0), "{:?}", f.v);
-        assert!((f.v[3] - 0.5).abs() < 1e-15, "a value inside the bound is left alone");
+        let mut ends = [f64::NAN, f64::INFINITY, -1e300, 0.5];
+        let mut nodes = ends.map(<Portable as Simd>::splat);
+        let settings = Settings::new::<Portable>(&[c]);
+        let moves = Moves { from: &settings, to: &settings, begin: 0.0, length: 1.0 };
+        f.solver.guard::<Portable>(0, 1.0, moves, &[0.0, 0.1, 0.2, 0.5], &mut ends, &mut nodes);
+        assert!(ends.iter().all(|v| v.abs() < 8.0), "{ends:?}");
+        assert!((ends[3] - 0.5).abs() < 1e-15, "a value inside the bound is left alone");
+        assert_eq!(nodes.map(Simd::to_array), ends.map(|v| [v; 4]));
     }
 
     /// `|v₁|² − |v₀|² = 2 Σ bᵢ Vᵢ Fᵢ`: the step stores exactly the energy its currents deliver.
     #[test]
     fn a_step_balances_the_energy() {
         let mut f = Filter::new(Circuit::default(), [Pole::Low; 4]);
+        f.set_max_angle(0.8); // one step a tick
         let c = Controls { pole: [0.7; 4], ..Controls::default() };
         let mut x = Excitation::default();
-        x.add_line(3.0, -4.0);
+        x.add_line(3.0, 1.5);
         for _ in 0..50 {
-            let before = f.v;
+            let before = f.capacitors();
             f.tick(&x, &c, &c, &(), &mut [0.0; MOMENTS]);
-            let trail = f.last.unwrap();
+            let (trail, after) = (&f.solver.trail, f.capacitors());
             for p in 0..4 {
                 let delivered: f64 = (0..4)
                     .map(|i| {
                         let input = if p == 0 {
-                            2.4 * ((3.0 - 7.0 * C[i]) / 2.4).tanh()
+                            2.4 * ((3.0 - 1.5 * C[i]) / 2.4).tanh()
                         } else {
-                            trail.nodes[p - 1][i]
+                            trail.nodes[p - 1][i][0]
                         };
-                        let v = trail.nodes[p][i];
+                        let v = trail.nodes[p][i][0];
                         2.0 * B[i] * v * 0.7 * 2.0 * ((input - v) / 2.0).tanh()
                     })
                     .sum();
-                let stored = f.v[p] * f.v[p] - before[p] * before[p];
+                let stored = after[p] * after[p] - before[p] * before[p];
                 assert!((stored - delivered).abs() < 2e-6, "pole {p}: {stored} vs {delivered}");
             }
         }
@@ -779,9 +1493,10 @@ mod tests {
                 let (mut a, mut b) = ([0.0; MOMENTS], [0.0; MOMENTS]);
                 native.tick(&x, &c, &c, &(), &mut a);
                 if n % 3 == 0 {
-                    portable.last = None;
+                    portable.solver.trail.length = [f64::NAN];
                 }
-                portable.run::<Portable>(&x, &c, &c, &(), &mut b);
+                Tick { filter: &mut portable, x: &x, from: &c, to: &c, stages: &[()], out: &mut b }
+                    .run::<Portable>();
                 for (a, b) in a.iter().zip(b) {
                     assert!((a - b).abs() < 1e-6, "{poles:?}, tick {n}: {a} vs {b}");
                 }
@@ -803,9 +1518,11 @@ mod tests {
             x.clear();
             for _ in 0..12_000 {
                 f.tick(&x, &c, &c, &(), &mut [0.0; MOMENTS]);
-                assert!(f.v.iter().all(|v| *v == 0.0 || v.is_normal()), "{poles:?}: {:?}", f.v);
+                let v = f.capacitors();
+                assert!(v.iter().all(|v| *v == 0.0 || v.is_normal()), "{poles:?}: {v:?}");
             }
-            assert!(f.v.iter().all(|v| v.to_bits() << 1 == 0), "{poles:?}: {:?}", f.v);
+            let v = f.capacitors();
+            assert!(v.iter().all(|v| v.to_bits() << 1 == 0), "{poles:?}: {v:?}");
         }
     }
 
@@ -818,6 +1535,7 @@ mod tests {
             // Below 2, where the first of these loops, one low and one high pole, starts to oscillate.
             // A rounding error would set that off.
             let c = Controls { pole: [0.3; 4], resonance: 1.9, ..Controls::default() };
+            f.set_max_angle(0.8); // one step a tick
             let mut out = [0.0; MOMENTS];
             for _ in 0..1_000 {
                 assert!(!f.tick(&Excitation::default(), &c, &c, &(), &mut out));

@@ -6,16 +6,16 @@ use std::sync::OnceLock;
 use crate::projector::bessel_i0;
 
 /// Coefficients on one side of the centre that are not zero.
-const PAIRS: usize = 28;
+const PAIRS: usize = 40;
 /// Slots of the delay lines: a power of two above `2 · PAIRS`.
-const SLOTS: usize = 64;
+const SLOTS: usize = 128;
 
 static TAPS: OnceLock<[f64; PAIRS]> = OnceLock::new();
 
-/// Halves the sample rate: a linear-phase half-band filter of 111 coefficients.
+/// Halves the sample rate: a linear-phase half-band filter of 159 coefficients.
 ///
 /// At a host rate of 48 kHz it is flat to 20 kHz, and what would fold back below 20 kHz is
-/// 140 dB down.
+/// 190 dB down.
 #[derive(Debug, Clone)]
 pub struct Halfband {
     taps: &'static [f64; PAIRS],
@@ -39,7 +39,7 @@ impl Halfband {
     #[must_use]
     pub fn new() -> Self {
         let taps = TAPS.get_or_init(|| {
-            const BETA: f64 = 14.5;
+            const BETA: f64 = 20.5;
             let reach = 2.0 * PAIRS as f64;
             let taps: [f64; PAIRS] = std::array::from_fn(|i| {
                 let x = 2.0 * i as f64 + 1.0;
@@ -101,7 +101,7 @@ mod tests {
         }
         for khz in [28.0, 28.7, 30.0, 33.3, 40.0, 47.0, 48.0] {
             let db = 20.0 * gain(khz / 96.0).log10();
-            assert!(db < -138.0, "{khz} kHz: {db:.1} dB");
+            assert!(db < -190.0, "{khz} kHz: {db:.1} dB");
         }
     }
 

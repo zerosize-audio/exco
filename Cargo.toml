@@ -9,7 +9,7 @@ repository = "https://github.com/zerosize-audio/exco"
 readme = "README.md"
 keywords = ["audio", "dsp", "filter", "synthesizer", "vcf"]
 categories = ["multimedia::audio", "simulation"]
-include = ["/src", "/examples", "/tests", "/README.md", "/MATH_SPEC.md", "/CHANGELOG.md", "/LICENSE"]
+include = ["/src", "/build.rs", "/examples", "/tests", "/README.md", "/MATH_SPEC.md", "/CHANGELOG.md", "/LICENSE"]
 
 [lints.rust]
 warnings = "deny"
