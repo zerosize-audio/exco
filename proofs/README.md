@@ -19,7 +19,7 @@
 | `ladder_bounded` | the whole filter is bounded for ever, for every setting of the pole switches, any input and any movement of the controls |
 | `pair_is_cell`, `tanh_firm`, `abs_tanh_lt_one` | the transistor pair is a cell of the kind that the others assume |
 | `loop_newton_climbs`, `tanh_le_tangent` | Newton's method for a loop without a low-pass never overshoots |
-| `runaway_rate_le` | how fast a loop with a single low-pass can run away |
+| `runaway_rate_le` | how fast a loop with a single low-pass can run away, if all its poles have the same frequency |
 | `hold_restores_the_pole` | the identity behind pitch hold |
 
 The theorems take three facts about the Gauss tableau as hypotheses. Unit tests in `src/tableau.rs`

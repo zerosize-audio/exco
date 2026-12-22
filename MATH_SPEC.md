@@ -96,10 +96,21 @@ the first pass a short series from the last value replaces it if the angle moved
 No pole turns by more than 0.8 radians in a step, so at 96 000 ticks a second steps are cut from 12.2 kHz
 up. The error falls with the eighth power, about 48 dB per halving.
 
-A loop with a single low-pass among $n$ connected poles needs more care. It has a real, growing solution
-$e^{\sigma t}$ with $(\sigma + 1)^n = k\sigma^{n-1}$, so $\sigma \le k - n$ (*runaway_rate_le*). It runs
-until the amplifier saturates, and can be faster than any pole. There the angle counts
-$\max(1, k - n + 1)$ times.
+A loop with a single low-pass among $n$ connected poles needs more care. It can have a real, growing
+solution $e^{\sigma t}$, which runs until the amplifier saturates and can be faster than any pole. With all
+poles at the same frequency, in units of which $(\sigma + 1)^n = k\sigma^{n-1}$, it is no faster than
+$\sigma \le k - n$ (*runaway_rate_le*). Poles that are spread apart allow more. With the low-pass at
+$\omega_1$ and the high-passes at $\omega_2 \dots \omega_n$,
+
+$$k\,\omega_1\sigma^{n-1} = (\sigma + \omega_1)\prod_{p=2}^{n}(\sigma + \omega_p) \ge (\sigma + \omega_1)\,\sigma^{n-1},$$
+
+so $\sigma \le (k - 1)\,\omega_1$, and it comes close to that when the high-passes are far below the low-pass.
+
+In such a loop the runaway counts as a pole with the frequency
+$\min\big((k - n + 1)\,\omega_{\max},\ (k - 1)\,\omega_1\big)$, where $\omega_{\max}$ is the fastest pole. Both
+cover equal poles. The second is a bound for spread ones too, and saves steps when the low-pass is slow. When
+it is not, the first is a compromise between accuracy and cost: the fastest runaways turn further than 0.8 in
+a step.
 
 A step that has not converged in 12 passes is done again in two halves, down to 1/64 of the piece. If
 even that fails, the voltages are held to the bound of *cell_step_bounded*, which no exact solution
@@ -107,11 +118,17 @@ exceeds.
 
 ## 6. Back to samples
 
-The output at a step's nodes defines a cubic. Its Legendre moments over the tick,
+The output is known at each step's four nodes. Its Legendre moments over the tick,
 
 $$\mu_d = \int_0^1 P_d(2t - 1)\,y(t)\,dt, \qquad d = 0 \dots 15,$$
 
-are added up over the steps. A sample is the convolution of $y$ with a 32-tick Kaiser-windowed sinc
+come from there in one of two ways:
+
+- **A step that fills the tick:** the moments of the cubic through the nodes, in closed form. There are four.
+- **A shorter step:** Gauss quadrature of $P_d\,y$ at the nodes, for all sixteen. These are added up over the
+  steps.
+
+A sample is the convolution of $y$ with a 32-tick Kaiser-windowed sinc
 ($\beta = 21$), which in these coordinates is a dot product
 ([CB-SPMP's specification](https://github.com/zerosize-audio/cb-spmp/blob/main/MATH_SPEC.md), section 1).
 A tick that took one step has four moments and skips the other twelve.

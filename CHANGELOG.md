@@ -3,6 +3,13 @@
 This project follows [semantic versioning](https://semver.org). Before 1.0, a new minor version may break
 the API.
 
+## Unreleased
+
+- A loop with a single low-pass takes fewer steps if that low-pass is slow, down to a quarter, with no
+  loss of accuracy that matters.
+- `MATH_SPEC.md` says how fast such a loop can run away when its poles are spread apart, and how the
+  moments of a short step are found.
+
 ## 0.1.0 (2026-12-22)
 
 First release.

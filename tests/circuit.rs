@@ -139,6 +139,35 @@ fn driven_hard_it_follows_the_differential_equations() {
 }
 
 /// The same circuit in units a thousand times smaller gives the same signal, to the last digits.
+/// Three high-passes far above a single low-pass: the loop's runaway is as slow as the low-pass, so
+/// even the highest resonance needs no more steps than the poles themselves.
+#[test]
+fn a_slow_low_pass_makes_a_loop_cheap_and_keeps_it_exact() {
+    const N: usize = 2_000;
+    for low in 0..4 {
+        let mut poles = [Pole::High; 4];
+        poles[low] = Pole::Low;
+        let mut pole = [1.3; 4];
+        pole[low] = 0.12;
+        let controls = Controls { pole, resonance: 7.5, ..Controls::default() };
+        let circuit = Circuit::default();
+        let (mut filter, mut v) = (Filter::new(circuit, poles), [0.0; 4]);
+        let reference = Reference { circuit, poles, controls };
+        let saw = Saw { period: 367.3, level: 0.5 };
+        let mut x = Excitation::default();
+        for n in 0..N {
+            saw.tick(n, &mut x);
+            filter.tick(&x, &controls, &controls, &(), &mut [0.0; MOMENTS]);
+            reference.tick(&x, &mut v, &mut [0.0; MOMENTS]);
+            for (ours, exact) in filter.capacitors().iter().zip(v) {
+                assert!((ours - exact).abs() < 1e-6, "low-pass {low}, tick {n}: {ours} vs {exact}");
+            }
+        }
+        // two for the high-passes' 1.3 radians, and a few more around the edges
+        assert!(filter.effort().steps < 2 * N as u64 + 50, "{:?}", filter.effort());
+    }
+}
+
 #[test]
 fn the_unit_of_voltage_does_not_matter() {
     const SCALE: f64 = 1e-3;

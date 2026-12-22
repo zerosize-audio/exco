@@ -56,9 +56,9 @@ struct Wiring {
     direct: bool,
     /// Points of the ladder, counted from its input, that the input reaches directly.
     exposed: usize,
-    /// One less than the number of connected poles if exactly one of several is a low-pass,
-    /// otherwise infinity. See [`Self::haste`].
-    calm: f64,
+    /// The low-pass and the number of high-passes, if there is exactly one low-pass among them.
+    /// See [`Self::fastest`].
+    lone_low: Option<(usize, f64)>,
 }
 
 impl Wiring {
@@ -72,19 +72,34 @@ impl Wiring {
             sign: feedback_sign(poles),
             direct: low == 0,
             exposed: 1 + poles.iter().take_while(|p| **p != Pole::Low).count(),
-            calm: if low == 1 && high > 0 { high as f64 } else { f64::INFINITY },
+            lone_low: poles
+                .iter()
+                .position(|p| *p == Pole::Low)
+                .filter(|_| low == 1 && high > 0)
+                .map(|p| (p, high as f64)),
         }
     }
 
-    /// How much faster than its fastest pole the filter can move.
+    /// The fastest that anything in the filter moves, for poles at these frequencies.
     ///
-    /// The loop's natural frequencies solve `(s + 1)ⁿ = k sʰ` for `n` connected poles, `h` of
-    /// them high-pass, in units of the cutoff. With a single low-pass one of them is a runaway
-    /// no faster than `s = k − n`, which only the resonance amplifier's ceiling stops
-    /// (`runaway_rate_le` in the proofs). The other mixtures stay near the cutoff.
+    /// That is usually the fastest pole. The natural frequencies of a loop of equal poles solve
+    /// `(s + 1)ⁿ = k sʰ` for `n` connected poles, `h` of them high-pass, in units of the cutoff.
+    /// With a single low-pass one of them is a runaway no faster than `s = k − n`, which only the
+    /// resonance amplifier's ceiling stops (`runaway_rate_le` in the proofs). The other mixtures
+    /// stay near the cutoff.
+    ///
+    /// With poles spread apart the runaway can reach `k − 1` times the low-pass. If that is slow,
+    /// so is the runaway. If not, following it as closely as a pole would cost more than it gains,
+    /// and `k − n + 1` times the fastest pole is a compromise (`MATH_SPEC.md`, section 5).
     #[inline(always)]
-    fn haste(&self, resonance: f64) -> f64 {
-        (resonance - self.calm).max(1.0)
+    fn fastest(&self, pole: [f64; 4], resonance: f64) -> f64 {
+        let fastest = pole.into_iter().fold(0.0, f64::max);
+        match self.lone_low {
+            Some((low, high)) => {
+                fastest.max(((resonance - high) * fastest).min((resonance - 1.0) * pole[low]))
+            }
+            None => fastest,
+        }
     }
 }
 
@@ -269,14 +284,10 @@ impl Filter {
         out: &mut Moments,
     ) -> bool {
         let mut wave = x.smooth();
-        let fastest = (0..4)
-            .map(|p| {
-                self.wiring.connected[p]
-                    * from.pole[p].max(to.pole[p])
-                    * self.hold.from[p].max(self.hold.to[p])
-            })
-            .fold(0.0, f64::max);
-        let allowances = fastest * self.wiring.haste(from.resonance.max(to.resonance)) / self.max_angle;
+        let pole = std::array::from_fn(|p| {
+            self.wiring.connected[p] * from.pole[p].max(to.pole[p]) * self.hold.from[p].max(self.hold.to[p])
+        });
+        let allowances = self.wiring.fastest(pole, from.resonance.max(to.resonance)) / self.max_angle;
         let mut begin = 0.0;
         let mut wide = false;
         let mut edges = x.edges().iter();
@@ -612,8 +623,9 @@ fn close_direct_loop<S: Simd>(target: S, k: S, ceiling: f64, guess: S) -> S {
     ])
 }
 
-/// Adds the moments of one step's output. A step that fills the tick has its first four moments
-/// in closed form; a shorter one is integrated against all sixteen polynomials.
+/// Adds the moments of one step's output. A step that fills the tick gives the four moments of
+/// the cubic through its nodes; a shorter one is integrated against all sixteen polynomials by
+/// Gauss quadrature.
 #[inline(always)]
 fn project<S: Simd>(at: f64, length: f64, time: S, y: S, out: &mut Moments) {
     /// `P_{d+1} = grow · x P_d − keep · P_{d−1}`, with `[grow, keep]` for each `d`.

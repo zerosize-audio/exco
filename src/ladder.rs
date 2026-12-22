@@ -124,6 +124,15 @@ impl Default for Frozen {
 }
 
 impl Frozen {
+    /// Runs through the ladder once to see how the loop's input reaches each pole, then closes it.
+    ///
+    /// Of a change of its input, a cell with slope `s` passes `λ s / (1 + λ s)` on as a low-pass
+    /// and `1 / (1 + λ s)`, its pivot, as a high-pass. With `R` the product of all four, the loop's
+    /// input answers its output by `κ / (1 − κ R)`.
+    ///
+    /// `κ` is the loop's slope. If the loop is direct, [`Slopes::read`] has averaged `κ / (1 − κ)`
+    /// in its place, the slope with the instant feedback already in it, and `x / (1 + x)` turns
+    /// that back into `κ`.
     #[inline(always)]
     pub fn new<S: Simd>(high: [bool; 4], slopes: Slopes) -> Self {
         let (lambda_re, lambda_im) = (S::Half::new(LAMBDA_RE), S::Half::new(LAMBDA_IM));
