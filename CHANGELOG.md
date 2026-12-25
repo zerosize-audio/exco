@@ -5,6 +5,9 @@ the API.
 
 ## Unreleased
 
+- A `Quartet` with only one or two voices awake computes each by itself. On an Apple M4 a single
+  voice takes about 40 % of the time that it took, and two take about 70 %. It changes over in the middle of a
+  sound, and nothing of that is heard.
 - **Every step is proved accurate.** It works out a bound for its distance from the circuit's exact solution, and is
   cut in two if that is more than 10⁻⁷ of the circuit's smallest level. `proofs/StepBound.lean` proves that the bound
   holds, for every circuit, input and setting. `Filter::set_max_error` changes the limit, and

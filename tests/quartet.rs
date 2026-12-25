@@ -130,6 +130,74 @@ fn voices_sleep_and_wake() {
     run(&mut quartet, &mut alone, 500);
 }
 
+/// One or two voices are computed by themselves, three or four together. Notes that come and go make a
+/// quartet change over in the middle of the others' sound, which must not be heard.
+#[test]
+fn nothing_is_heard_of_other_voices_coming_and_going() {
+    let circuits = [
+        Circuit::default(),
+        Circuit { offset: [0.04, -0.03, 0.02, -0.04], pitch_hold: 1.0, ..Circuit::default() },
+        Circuit { compensation: 1.0, ..Circuit::default() },
+        Circuit { feedback_ceiling: 0.5, ..Circuit::LINEAR },
+    ];
+    let wirings = [[Low; 4], [High; 4], [Low, Low, High, High], [Low, Through, High, Through]];
+    let mut poles = wirings;
+    let mut random = Random(0xD1B5_4A32_D192_ED03);
+    let mut alone: [Voice; 4] = std::array::from_fn(|l| Voice::new(circuits[l], poles[l]));
+    let mut quartet = Quartet::new(circuits, poles);
+    let mut saws =
+        [61.3, 211.7, 17.9, 997.1].map(|period| Saw { phase: 0.3, step: 1.0 / period, level: 1.5 });
+    let mut input: [[Excitation; 2]; 4] = Default::default();
+    let mut controls = [Controls::default(); 4];
+    let (mut changes, mut few) = (0, false);
+    for block in 0..20_000 {
+        // voice 0 plays all the time, the others come and go, often after only a few blocks
+        if block % 7 == 0 && random.next() < 0.3 {
+            let l = 1 + block / 7 % 3;
+            if quartet.is_awake(l) {
+                quartet.sleep(l);
+            } else {
+                quartet.wake(l);
+                alone[l].wake();
+            }
+        }
+        if block % 1_000 == 999 {
+            // a switch flips while the quartet is in either state
+            let l = block / 1_000 % 4;
+            poles[l] = if poles[l] == wirings[l] { [Low, High, Low, Low] } else { wirings[l] };
+            quartet.set_poles(l, poles[l]);
+            alone[l].filter_mut().set_poles(poles[l]);
+            assert_eq!((quartet.poles(l), quartet.circuit(l)), (poles[l], &circuits[l]));
+        }
+        let awake = (0..4).filter(|l| quartet.is_awake(*l)).count();
+        changes += u32::from((awake <= 2) != few);
+        few = awake <= 2;
+        for l in 0..4 {
+            controls[l] = Controls {
+                pole: [0; 4].map(|_| 0.9 * random.next() * random.next()),
+                resonance: 1.8 * random.next(),
+                gain: 0.5 + random.next(),
+                mix: Mix::behind(4 - l),
+            };
+            saws[l].draw(&mut input[l][0]);
+            saws[l].draw(&mut input[l][1]);
+        }
+        let together = quartet.process(input.each_ref(), &controls, &[(); 4]);
+        for l in 0..4 {
+            if !quartet.is_awake(l) {
+                assert_eq!(together[l], [0.0; 2]);
+                continue;
+            }
+            let samples = alone[l].process(&input[l], &controls[l], &());
+            let close = if circuits[l].pitch_hold > 0.0 { 1e-6 } else { 5e-8 };
+            for (a, b) in samples.iter().zip(together[l]) {
+                assert!((a - b).abs() < close, "voice {l}, block {block}: {a} and {b}");
+            }
+        }
+    }
+    assert!(changes > 100, "only {changes} changes");
+}
+
 /// What is not on a harmonic of a saw is 180 dB below it, however hard the filter is driven, and even if
 /// the edges come through a high-pass.
 #[test]

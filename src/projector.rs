@@ -112,6 +112,28 @@ impl<const L: usize> Ring<L> {
         }
     }
 
+    /// Takes over the past of one of `other`'s voices.
+    pub fn take<const M: usize>(&mut self, voice: usize, other: &Ring<M>, from: usize) {
+        for lag in 0..RING_TICKS {
+            // `pos` is the oldest tick's slot in both
+            let (slot, old) = ((self.pos + lag) % RING_TICKS, (other.pos + lag) % RING_TICKS);
+            let (wide, widest) = (other.wide >> old & 1, other.widest >> old & 1);
+            // the last eight moments stay where they are when a tick has none, and mean nothing
+            if widest != 0 && self.widest >> slot & 1 == 0 {
+                self.fours[2][slot] = [[0.0; L]; 4];
+                self.fours[3][slot] = [[0.0; L]; 4];
+            }
+            for (four, used) in [1, wide, widest, widest].into_iter().enumerate() {
+                for d in 0..4 {
+                    self.fours[four][slot][d][voice] =
+                        if used == 0 { 0.0 } else { other.fours[four][old][d][from] };
+                }
+            }
+            self.wide |= wide << slot;
+            self.widest |= widest << slot;
+        }
+    }
+
     /// Takes a tick's moments.
     #[cfg_attr(optimised, inline(always))]
     pub fn feed<F: Field<L>>(&mut self, spectrum: &Spectrum<L>) {

@@ -100,7 +100,9 @@ exponential above that. The offsets $\varepsilon_p$ go through the same function
 **Four voices at once.** Nothing in this section depends on which voice an equation belongs to. `Quartet`
 solves the equations of four voices with one voice in each lane of a vector, and `Voice` those of one with
 one node in each lane. Both are the same code. The voices of a quartet iterate until the last of them has
-converged, but each has its own edges, its own steps and its own test for stopping.
+converged, but each has its own edges, its own steps and its own test for stopping. If no more than two are
+awake, `Quartet` solves them as `Voice` does, one after the other. What a voice carries from one step to the next
+is the same in both, so it moves over as it is.
 
 ## 5. Step size
 

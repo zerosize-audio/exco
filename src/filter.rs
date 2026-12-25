@@ -283,6 +283,20 @@ impl<const L: usize> Settings<L> {
         }
     }
 
+    /// Takes over the controls of one of `other`'s voices.
+    pub fn take<const M: usize>(&mut self, voice: usize, other: &Settings<M>, from: usize) {
+        for p in 0..4 {
+            self.pole[p][voice] = other.pole[p][from];
+        }
+        self.resonance[voice] = other.resonance[from];
+        self.gain[voice] = other.gain[from];
+        for i in 0..5 {
+            self.mix[i][voice] = other.mix[i][from];
+        }
+        // a point too many only costs a look at its shares
+        self.heard |= other.heard;
+    }
+
     /// Changes one voice's controls. Call [`Self::listen`] afterwards.
     #[cfg_attr(optimised, inline(always))]
     pub fn set(&mut self, voice: usize, c: &Controls) {
@@ -613,6 +627,32 @@ impl<const L: usize> Solver<L> {
                 }
             }
         }
+    }
+
+    /// Takes over one of `other`'s voices as it is, in the middle of its sound.
+    pub fn take<const M: usize>(&mut self, voice: usize, other: &Solver<M>, from: usize) {
+        self.set_circuit(voice, other.circuits[from]);
+        self.set_poles(voice, other.wirings[from].poles);
+        for p in 0..4 {
+            self.v[p][voice] = other.v[p][from];
+            self.trail.start[p][voice] = other.trail.start[p][from];
+            self.hold.square[p][voice] = other.hold.square[p][from];
+            self.hold.work[p][voice] = other.hold.work[p][from];
+            self.hold.from[p][voice] = other.hold.from[p][from];
+            self.hold.to[p][voice] = other.hold.to[p][from];
+            for node in 0..4 {
+                self.trail.nodes[p][node][voice] = other.trail.nodes[p][node][from];
+            }
+        }
+        for node in 0..4 {
+            self.loop_in[node][voice] = other.loop_in[node][from];
+        }
+        self.trail.length[voice] = other.trail.length[from];
+        self.speed[voice] = other.speed[from];
+        self.strain[voice] = other.strain[from];
+        self.effort[voice] = other.effort[from];
+        // only a guess for the next step, and one of another state
+        self.frozen = Frozen::default();
     }
 
     pub fn set_max_angle(&mut self, radians: f64) {

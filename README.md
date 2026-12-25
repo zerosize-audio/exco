@@ -102,7 +102,9 @@ let samples: [[f64; 2]; 4] = quartet.process(input.each_ref(), &[controls; 4], &
 
 Each voice keeps its own circuit, switches, controls, input and stage, and sounds as it would alone: the
 tests hold the two within 5e-8 of each other, or 1e-6 with pitch hold. The four take as many steps as the busiest of them, so put
-voices with similar cutoffs together if you can choose.
+voices with similar cutoffs together if you can choose. While only one or two of them are awake, a quartet
+computes each by itself, because that is faster, and it changes over without a trace in the sound. So let voices
+`sleep` when their notes have ended.
 
 How much that saves depends on the CPU. A `Voice` uses SIMD too, for the four instants of a step. With the
 wide vectors of AVX2, a quartet makes much better use of them. ARM's are half as wide, and one voice nearly
